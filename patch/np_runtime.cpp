@@ -4,7 +4,7 @@
  * There is no source tree or linker script for the original application, so
  * writable state is deliberately kept in two ranges that the patcher owns:
  *
- *   0x2000E400..0x2000F7FF  diagnostic block in free DTCM (part retained)
+ *   0x2000E400..0x2001495F  diagnostics, clock timestamps and project map metadata in DTCM
  *   0x3003C000..0x3003FFFF  fixed pools carved from the top of the D2 heap
  *
  * tools/patch.py reduces the stock heap limit by exactly 16 KiB.  This is
@@ -402,10 +402,16 @@ extern "C" void *np_new(uint32_t size)
     }
 }
 
+namespace { [[maybe_unused]] bool free_map_node(void *ptr); }
+
 extern "C" void np_delete(void *p)
 {
-    if (p == nullptr)
+    if (!p)
         return;
+#if NP_SYNC_LOAD
+    if (free_map_node(p))
+        return;
+#endif
     if (pool_release(p, kSmallBase, kSmallSize, kSmallCount, kPoolMeta,
                      D_POOL_SMALL_USED, D_POOL_SMALL_HIGH))
         return;
@@ -1388,6 +1394,67 @@ void telemetry_service()
 
 } /* namespace */
 
+namespace {
+constexpr uintptr_t kProjectManager = 0x2000C68Cu;
+struct ParamRecord {
+    const ParamRecord *next;
+    uint8_t note, type, slot, local;
+    uint16_t value;
+};
+struct ModNoteIndex {
+    uintptr_t cursor; // 0 ready, self dirty, 1 unrepresentable, otherwise next stock node
+    uint8_t counts[40];
+    uint16_t offsets[40][171];
+};
+static_assert(sizeof(ModNoteIndex) == D_LOAD_NODES - D_MN_INDEX);
+inline ModNoteIndex &mod_index()
+{
+    return *reinterpret_cast<ModNoteIndex *>(kDiag + D_MN_INDEX);
+}
+inline const ParamRecord *first_param(const uint8_t *mgr)
+{
+    return *reinterpret_cast<const ParamRecord *const *>(mgr + 0x1BC);
+}
+
+__attribute__((noinline)) void apply_mod_value(uint8_t *project, unsigned layer, unsigned slot, unsigned local, unsigned value)
+{
+    if (project[0x6034 + layer])
+        return;
+    *reinterpret_cast<float *>(project + 0x4268 + layer * 0x180C + (slot * 9 + local) * 4) =
+        static_cast<float>(value);
+    using Eval = void (*)(uint8_t *, unsigned, unsigned);
+    reinterpret_cast<Eval>(0x08116D9Du)(project, slot, local);
+}
+
+/* The project map is owned by main. Stored values can change in place.
+ * Insert (including rehash), both erase paths and clear/construct invalidate
+ * structural references before main can dispatch another note. */
+void service_mod_index()
+{
+    auto &index = mod_index();
+    if (index.cursor <= 1u)
+        return;
+    auto rec = reinterpret_cast<const ParamRecord *>(index.cursor);
+    if (index.cursor == reinterpret_cast<uintptr_t>(&index)) {
+        for (auto &count : index.counts)
+            count = 0;
+        rec = first_param(reinterpret_cast<const uint8_t *>(kProjectManager));
+    }
+    for (unsigned budget = 64; rec && budget; --budget, rec = rec->next) {
+        if (rec->type != 7 || rec->note >= 40 || rec->slot >= 19 || rec->local >= 9)
+            continue;
+        auto &count = index.counts[rec->note];
+        uintptr_t offset = reinterpret_cast<uintptr_t>(rec) - kHeapBase;
+        if (offset >= 0x40000u || (offset & 3u) || count >= 171u) {
+            index.cursor = 1u; // use the stock traversal until the next mutation
+            return;
+        }
+        index.offsets[rec->note][count++] = static_cast<uint16_t>(offset >> 2);
+    }
+    index.cursor = reinterpret_cast<uintptr_t>(rec);
+}
+} // namespace
+
 extern "C" void np_choke_flush();
 
 extern "C" void np_main_service()
@@ -1396,6 +1463,7 @@ extern "C" void np_main_service()
     if (diag(D_CHOKE_PEND) != 0u && diag(D_CHOKE_N) == 0u)
         np_choke_flush();
 
+    service_mod_index();
     uint32_t now = word(kDwtCyccnt);
     uint32_t last = diag(D_MAIN_LAST);
     diag(D_MAIN_LAST) = now;
@@ -1521,7 +1589,7 @@ extern "C" uint32_t np_qspi_defer(const void *event)
  * completion counts (byte 1) without replaying.  main's project service
  * (np_proj_service, at 0x08119A70, before the ticks are processed) replays
  * once every requested read is in and track 0 is in the last step of its
- * pattern (kLead ticks), then puts both tracks as far before the end of their
+ * pattern with 192..224 ticks left, then puts both tracks as far before the end of their
  * new patterns: step 1 of the new project falls where step 1 of the old one
  * would have.  Until then the image holds the new project while the old one
  * plays, so nothing that serialises or reads it may run: a promoted pattern
@@ -1533,18 +1601,9 @@ constexpr uintptr_t kTransport = 0x2000AF78u;  /* +0x6C: running            */
 constexpr uintptr_t kSeq = 0x2000CFF4u;        /* track t at +t*36: +0x44,
                                                 * +0x48 position in ticks,
                                                 * +0x60 pattern length      */
-constexpr uint32_t kLead = 224u;               /* into the last step: the
-                                                * step's notes fire once the
-                                                * position is past their
-                                                * tick (a swap at exactly
-                                                * the step's tick lost its
-                                                * note, sysemu), so 32 ticks
-                                                * in (16 ms at 120 BPM); the
-                                                * rest of the step is the
-                                                * replay's: 0.3 M
-                                                * instructions for a small
-                                                * project, 41 M (~100 ms)
-                                                * with 40 full mod notes    */
+/* Both ends matter: let the last step sound, and leave at least 3/4 of
+ * it for the swap. If the read misses this window, play another pass. */
+constexpr uint32_t kMinLead = 192u, kMaxLead = 224u;
 using ReplayFn = void (*)(void *);
 
 inline volatile uint8_t *pload() { return reinterpret_cast<volatile uint8_t *>(0x2000E400u + D_PLOAD); }
@@ -1558,15 +1617,17 @@ using LoadFn = void (*)(void *, unsigned);
  * ms in sysemu, and every step that falls in it comes late -- the stock's
  * load stumbles the moment it is asked for.  Playing, the read waits for
  * the start of a step (byte 3: the slot | 0x80) and has the step to run in;
- * not the last step, which is the replay's. */
-extern "C" void np_load_request(void *mgr, unsigned slot)
+ * not the last step, which is the replay's. Playing reads yield between
+ * slices. Stopped requests use the same accounting so that a MIDI Start
+ * during the read cannot make its callback complete the next selection. */
+extern "C" void np_load_request(void *, unsigned slot)
 {
-    if (!transport_running()) {
-        reinterpret_cast<LoadFn>(0x0811F8DDu)(mgr, slot);
-        return;
-    }
     volatile uint8_t *pl = pload();
-    pl[0] += 1u;
+    if (!(pl[3] & 0x80u)) {
+        if (pl[0] == pl[1])
+            pl[2] = pl[1];           /* replace an already-read, unapplied image */
+        pl[0] += 1u;
+    }
     pl[3] = uint8_t(slot | 0x80u);
 }
 
@@ -1578,6 +1639,444 @@ extern "C" void np_load_done(void *const *functor)
         return;
     }
     pl[1] += 1u;
+    if (pl[3] & 0x80u)
+        pl[2] = pl[1];              /* the waiting newer selection supersedes this read */
+}
+
+extern "C" void np_zero_buckets(void *, unsigned, unsigned);
+namespace {
+constexpr uintptr_t kStore = 0x24000000u;
+constexpr unsigned kSlice = 1024u;
+struct SkipRun { const uint8_t *begin, *end; unsigned last_size; };
+struct SlotScan {
+    const uint8_t *next;
+    unsigned replay; // 0 unavailable, 1 complete indexed read, 2 its scheduled restore
+    SkipRun group[64][2];
+};
+static_assert(sizeof(SlotScan) == NP_DIAG_SIZE - D_LOAD_SCAN);
+inline SlotScan &scan() { return *reinterpret_cast<SlotScan *>(kDiag + D_LOAD_SCAN); }
+constexpr uint8_t kSequenceSize[] = {16, 12, 10, 8, 8};
+
+// Index only complete, contiguous patch/sequence records from this read.
+// Keep the first event for the stock handler, which builds its directory.
+// A partial record is resumed from the same byte after the next transfer.
+void scan_slice(uintptr_t dest, unsigned bytes)
+{
+    auto &s = scan();
+    if (dest == kStore) {
+        np_zero_buckets(s.group, 0, sizeof(s.group));
+        s.next = reinterpret_cast<const uint8_t *>(kStore + 256);
+    }
+    const auto *end = reinterpret_cast<const uint8_t *>(dest + bytes);
+    const auto *p = s.next;
+    while (p && p < end) {
+        const unsigned id = *p;
+        unsigned n;
+        if (id == 254 || (id >= 10 && id <= 13)) {
+            static constexpr uint8_t sizes[] = {3, 4, 9, 6};
+            n = id == 254 ? 1 : sizes[id - 10];
+        } else if (id >= 23 && id <= 27) {
+            n = kSequenceSize[id - 23];
+        } else {
+            p = nullptr; // EOF or unrecognised grammar: use the general reader afterwards
+            break;
+        }
+        if (unsigned(end - p) < n)
+            break;
+        if (id == 12 || (id >= 23 && id <= 27)) {
+            const unsigned pattern = p[id == 12 ? 1 : 4];
+            if (pattern < 64) {
+                auto &r = s.group[pattern][id != 12];
+                if (!r.begin)
+                    r.begin = r.end = p + n;
+                else if (r.end == p) {
+                    r.end = p + n;
+                    r.last_size = n;
+                }
+            }
+        }
+        p += n;
+    }
+    s.next = p;
+}
+} // namespace
+
+/* State 2 of the stock queued read calls the driver's synchronous read.
+ * Its 64-byte coroutine frame outlives each main pass. Keep the queue
+ * head and callback intact while moving only the completed byte range.
+ * The driver's result is null or an error string; 1 means yield to main. */
+extern "C" uintptr_t np_project_read_slice(uint32_t *frame)
+{
+    auto *driver = reinterpret_cast<void *>(frame[5]);
+    using Read = uintptr_t (*)(void *, uint32_t, uint32_t, uint32_t);
+    Read read = (*reinterpret_cast<Read **>(driver))[4];
+    const uint32_t left = frame[8];
+    const bool panel = frame[12] == reinterpret_cast<uintptr_t>(&np_load_done);
+    const bool slice = panel && (transport_running() || *reinterpret_cast<volatile uint8_t *>(kTransport + 0x74) == 2u) && left > kSlice;
+    const unsigned size = slice ? kSlice : left;
+    const uintptr_t error = read(driver, frame[6], frame[7], size);
+    if (panel && !error && size == kSlice)
+        scan_slice(frame[7], size);
+    if (error || !slice) {
+        if (panel)
+            scan().replay = !error && size == kSlice;
+        return error;
+    }
+    frame[6] += size;
+    frame[7] += size;
+    frame[8] -= size;
+    return 1u;
+}
+
+namespace {
+/* Project map nodes must remain ordinary 16-byte D2 records: stock code
+ * follows their next pointers, and the Mod Note index holds D2 offsets.
+ * Dense restores allocate 112 at a time. Aligned 256-byte tiles let any
+ * stock eraser identify a slab node in constant time at operator delete.
+ * Only main owns project maps. IRQ frees of unrelated objects cannot fall
+ * inside a live page; the directory is cleared before returning its storage. */
+struct LoadNode { LoadNode *next; uint32_t key; uint16_t value, pad; uint32_t hash; };
+static_assert(sizeof(LoadNode) == 16);
+struct ParamMap {
+    LoadNode ***buckets; // address of the link preceding the first node in a bucket
+    uint32_t capacity;
+    LoadNode *head;
+    uint32_t count;
+    float max_load;
+    uint32_t next_resize;
+};
+constexpr unsigned kTile = 256, kTiles = 7, kPageNodes = kTiles * kTile / sizeof(LoadNode);
+struct NodePage {
+    NodePage **previous; // link pointing at us in the list of non-full pages
+    NodePage *next;
+    LoadNode *free, *fresh; // returned nodes, then the next unused cell
+    unsigned available;
+};
+struct PageDirectory {
+    NodePage *first;
+    uint16_t owner[(kHeapLimit - kHeapBase) / kTile];
+};
+static_assert(sizeof(PageDirectory) == D_LOAD_SCAN - D_LOAD_NODES);
+inline PageDirectory &pages() { return *reinterpret_cast<PageDirectory *>(kDiag + D_LOAD_NODES); }
+uintptr_t tiles(NodePage *p)
+{
+    return (reinterpret_cast<uintptr_t>(p + 1) + kTile - 1) & ~(kTile - 1);
+}
+void link_page(NodePage *p)
+{
+    p->previous = &pages().first;
+    p->next = pages().first;
+    if (p->next)
+        p->next->previous = &p->next;
+    pages().first = p;
+}
+void unlink_page(NodePage *p)
+{
+    *p->previous = p->next;
+    if (p->next)
+        p->next->previous = p->previous;
+}
+LoadNode *alloc_map_node(unsigned existing)
+{
+    auto *p = pages().first;
+    if (!p && existing >= 16) {
+        p = static_cast<NodePage *>(reinterpret_cast<MallocFn>(kStockMalloc)(sizeof(NodePage) + (kTiles + 1) * kTile));
+        if (p) {
+            const uintptr_t start = tiles(p);
+            auto *owners = &pages().owner[(start - kHeapBase) / kTile];
+            const unsigned id = 1u + ((reinterpret_cast<uintptr_t>(p) - kHeapBase) >> 2);
+            for (unsigned i = 0; i < kTiles; ++i)
+                owners[i] = id;
+            p->free = nullptr;
+            p->fresh = reinterpret_cast<LoadNode *>(start);
+            p->available = kPageNodes;
+            link_page(p);
+        }
+    }
+    if (!p)
+        return static_cast<LoadNode *>(np_new(sizeof(LoadNode)));
+    auto *node = p->free;
+    if (node)
+        p->free = node->next;
+    else
+        node = p->fresh++;
+    if (!--p->available)
+        unlink_page(p);
+    return node;
+}
+bool free_map_node(void *ptr)
+{
+    const uintptr_t offset = reinterpret_cast<uintptr_t>(ptr) - kHeapBase;
+    if (offset >= kHeapLimit - kHeapBase)
+        return false;
+    const unsigned id = pages().owner[offset / kTile];
+    if (!id)
+        return false;
+    auto *p = reinterpret_cast<NodePage *>(kHeapBase + (id - 1) * 4);
+    auto *node = static_cast<LoadNode *>(ptr);
+    node->next = p->free;
+    p->free = node;
+    if (p->available++ == 0)
+        link_page(p);
+    if (p->available == kPageNodes) {
+        unlink_page(p);
+        auto *owners = &pages().owner[(tiles(p) - kHeapBase) / kTile];
+        for (unsigned i = 0; i < kTiles; ++i)
+            owners[i] = 0;
+        reinterpret_cast<FreeFn>(kStockFree)(p);
+    }
+    return true;
+}
+} // namespace
+
+/* Both callers supply an aligned array of pointers and its size in bytes.
+ * Volatile stores keep -Os from converting this back to the bytewise memset. */
+extern "C" void np_zero_buckets(void *data, unsigned, unsigned bytes)
+{
+    auto *dst = static_cast<volatile uint32_t *>(data);
+    while (bytes >= 16) {
+        dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 0;
+        dst += 4;
+        bytes -= 16;
+    }
+    while (bytes) {
+        *dst++ = 0;
+        bytes -= 4;
+    }
+}
+
+/* The three stock erase passes drop normal layer 0/1 data and all saved
+ * Mod Notes, retaining temporary note 40. Rebuild bucket predecessors for
+ * surviving nodes in their exact original order, without rehash or shrink. */
+extern "C" void np_clear_project_map(uint8_t *mgr)
+{
+    auto *map = reinterpret_cast<ParamMap *>(mgr + 0x1B4);
+    auto *node = map->head;
+    if (!node)
+        return;
+    mod_index().cursor = reinterpret_cast<uintptr_t>(&mod_index());
+    np_zero_buckets(map->buckets, 0, map->capacity * 4);
+    LoadNode **link = &map->head;
+    while (node) {
+        auto *next = node->next;
+        const unsigned note = uint8_t(node->key), type = uint8_t(node->key >> 8);
+        if (type == 7 ? note != 40 : note <= 1) {
+            --map->count;
+            np_delete(node);
+        } else {
+            auto &pred = map->buckets[node->hash % map->capacity];
+            if (!pred)
+                pred = link;
+            *link = node;
+            link = &node->next;
+        }
+        node = next;
+    }
+    *link = nullptr;
+}
+
+/* Same bucket order as 0x0812C494. The hash is a byte reversal of
+ * the complete four-byte key. Rehash and prime selection stay on stock. */
+static uint16_t *map_value(ParamMap *map, uint32_t key)
+{
+    const uint32_t hash = __builtin_bswap32(key);
+    const unsigned bucket = hash % map->capacity;
+    LoadNode **link = map->buckets[bucket];
+    if (link) {
+        auto *n = *link;
+        do {
+            if (n->hash == hash)
+                return &n->value;
+            n = n->next;
+        } while (n && n->hash % map->capacity == bucket);
+    }
+    auto *node = alloc_map_node(map->count);
+    node->key = key;
+    node->value = 0;
+    if (map->count >= map->next_resize) {
+        node->next = nullptr;
+        using Insert = LoadNode *(*)(ParamMap *, unsigned, uint32_t, LoadNode *, unsigned);
+        reinterpret_cast<Insert>(0x0812C37Du)(map, bucket, hash, node, 1);
+    } else {
+        node->hash = hash;
+        if (!link) {
+            link = &map->head;
+            map->buckets[bucket] = link;
+            if (map->head)
+                map->buckets[map->head->hash % map->capacity] = &node->next;
+        }
+        node->next = *link;
+        *link = node;
+        ++map->count;
+    }
+    return &node->value;
+}
+extern "C" uint16_t *np_project_map_value(ParamMap *map, const uint32_t *key)
+{
+    // Bulk restore invalidates once on entry. Live edits invalidate on insertion.
+    const unsigned before = map->count;
+    auto *value = map_value(map, *key);
+    if (before != map->count)
+        mod_index().cursor = reinterpret_cast<uintptr_t>(&mod_index());
+    return value;
+}
+
+/* A contiguous group of serialized Mod Note parameters. The general
+ * reader owns the first unsupported record, including a factory reset. */
+static const uint8_t *restore_mod_notes(uint8_t *mgr, const uint8_t *p, const uint8_t *end,
+                                        const uint8_t *start)
+{
+    auto *map = reinterpret_cast<ParamMap *>(mgr + 0x1B4);
+    auto *project = reinterpret_cast<uint8_t *>(0x200047F0u);
+    const auto *begin = p;
+    unsigned previous = 255;
+    const unsigned primary = mgr[0x1D0], secondary = mgr[0x1D1];
+    while (end - p >= 6 && p[0] == 13) {
+        const unsigned note = p[1], slot = p[2], local = p[3];
+        if (note >= 40 || slot >= 19 || local >= 9)
+            break;
+        uint16_t value, destination;
+        __builtin_memcpy(&value, p + 4, sizeof(value));
+        __builtin_memcpy(&destination, p + 2, sizeof(destination));
+        const uint16_t reset = local == 0 ? reinterpret_cast<const uint16_t *>(0x08164480u)[slot] :
+                               local <= 5 ? 0x8000 : 0;
+        if (value == reset)
+            break;
+        p += 6;
+        const uint32_t key = note | 7u << 8 | (uint32_t(destination) << 16);
+        *map_value(map, key) = value;
+        if (note != previous) {
+            previous = note;
+            reinterpret_cast<uint32_t *>(mgr + 0x744)[note >> 5] |= 1u << (note & 31);
+            *reinterpret_cast<uint32_t *>(mgr + 0x58) = 0;
+        }
+        // Inactive notes have no callbacks that observe the journal cursor.
+        if (note == primary || note == secondary) {
+            *reinterpret_cast<uint32_t *>(mgr + 0x730) = p - start;
+            if (note == primary)
+                apply_mod_value(project, 0, slot, local, value);
+            if (note == secondary)
+                apply_mod_value(project, 1, slot, local, value);
+        }
+    }
+    if (p != begin)
+        *reinterpret_cast<uint32_t *>(mgr + 0x730) = p - start;
+    return p;
+}
+
+/* Restore a normal active step straight into the stock time bucket. The
+ * five payload readers are the same registered codecs the factory calls;
+ * the owning interface and insertion order match the native add handlers. */
+static bool restore_step(uint8_t *mgr, unsigned kind, const uint8_t *p)
+{
+    const unsigned pat = p[4], primary = mgr[0x183], secondary = mgr[0x184];
+    if (p[1] || !secondary || primary == secondary || (pat != primary && pat != secondary))
+        return false;
+    const unsigned layer = pat == secondary;
+    const unsigned tick = p[2] | (unsigned(p[3]) << 8);
+    alignas(4) uint8_t payload[12]{};
+    static constexpr uint16_t codecs[] = {0x4D89, 0x4B3D, 0x53CD, 0x1229, 0x1239};
+    using Decode = int (*)(uintptr_t, void *, const uint8_t *);
+    if (reinterpret_cast<Decode>(0x0812C000u + codecs[kind])(0x2000CE68u, payload, p+4))
+        return false;
+    reinterpret_cast<uint32_t *>(mgr + 0x73C)[pat >> 5] |= 1u << (pat & 31);
+    if (tick >= *reinterpret_cast<const uint16_t *>(kSeq + 0x60 + 36 * layer))
+        return true;
+    const unsigned n = kSequenceSize[kind] - 4;
+    auto *node = static_cast<uint32_t *>(np_new(8 + ((n + 3) & ~3u)));
+    node[0] = 0x081642A4u + 0x34 * kind;
+    node[1] = node[0] + 0x1C;
+    payload[0] = layer;
+    auto *data = reinterpret_cast<uint8_t *>(node + 2);
+    for (unsigned i = 0; i < n; ++i)
+        data[i] = payload[i];
+    struct Step { uint16_t flags, tick; uint32_t enabled; void *value; };
+    Step step{0x8000, uint16_t(tick), 1, node+1};
+    using Insert = void (*)(uintptr_t, Step *);
+    reinterpret_cast<Insert>(0x081582A5u)(kSeq + 0x8C + 0x63C * layer, &step);
+    return true;
+}
+
+/* The general stock journal reader moves an optional<unique_ptr<Event>>
+ * through several temporaries. Use the same factory, dispatcher, EOF type
+ * check and deleting destructor. During normal whole-project restore, a
+ * non-default Mod Note write has a much shorter equivalent: there is no
+ * undo for replay and no controller notification for an inactive note.
+ * Selected layers use the same controller write as live Mod Note playback.
+ * Resets, imports and pattern-only reads keep their stock event dispatch. */
+extern "C" void np_project_journal(uint8_t *mgr, const uint8_t *start, uint32_t size)
+{
+    struct Span { const uint8_t *data; uint32_t size; } cursor{start, size};
+    struct Optional { void *event; uint8_t engaged; };
+    auto *registry = reinterpret_cast<uint8_t *>(0x2000CE68u);
+    const bool whole = size && start == reinterpret_cast<const uint8_t *>(0x24000100u) &&
+                        start[0] == 0xFE && mgr[0x211] == 0 && mgr[0x72D] == 1;
+    bool direct = whole;
+    while (cursor.size) {
+        const uint8_t *p = cursor.data;
+        if (direct && *p == 13) {
+            registry[0x110] = 6;
+            mod_index().cursor = reinterpret_cast<uintptr_t>(&mod_index());
+            cursor.data = restore_mod_notes(mgr, p, p + cursor.size, start);
+            if (cursor.data != p) {
+                cursor.size -= cursor.data - p;
+                continue;
+            }
+        }
+        // For each inactive pattern the stock handlers build the patch
+        // and sequence directory on the first event of each kind. Later
+        // events in that section just destroy the temporary event.
+        const unsigned id = *p;
+        if (whole && (id == 12 || (id >= 23 && id <= 27))) {
+            unsigned n = id == 12 ? 9 : kSequenceSize[id - 23];
+            if (cursor.size >= n) {
+                const unsigned pattern = p[id == 12 ? 1 : 4];
+                if (pattern < 64 && pattern == mgr[0x72E] && mgr[0x334 + (id != 12) + 16 * pattern]) {
+                    unsigned width = n;
+                    if (pattern != mgr[0x183] && pattern != mgr[0x184]) {
+                        const auto &r = scan().group[pattern][id != 12];
+                        if (scan().replay == 2 && p == r.begin && r.last_size && unsigned(r.end - p) <= cursor.size) {
+                            width = r.last_size;
+                            n = r.end - p;
+                        }
+                    } else if (id == 12 || !restore_step(mgr, id - 23, p))
+                        goto stock_event;
+                    registry[0x110] = width;
+                    cursor.data += n;
+                    cursor.size -= n;
+                    *reinterpret_cast<uint32_t *>(mgr + 0x730) = cursor.data - start;
+                    continue;
+                }
+            }
+        }
+    stock_event:
+        if (*p != 254 && *p != 10 && *p != 13)
+            direct = false;
+        Optional opt{};
+        using Read = void (*)(Optional *, void *, Span *);
+        reinterpret_cast<Read>(0x08123C19u)(&opt, registry, &cursor);
+        *reinterpret_cast<uint32_t *>(mgr + 0x730) = cursor.data - start;
+        if (!opt.engaged)
+            break;
+        const bool eof = *p == 9; // registered EOFData factory, dispatched once on exit
+        using Dispatch = void (*)(void *, void **);
+        // The stock manager binds these seven concrete factories at startup.
+        // Its erased dispatcher marks the ProjectEvent replay bit at +4 and
+        // selects this same consuming member function by the RTTI name.
+        if (whole && (id == 11 || id == 12 || (id >= 23 && id <= 27))) {
+            static constexpr uint16_t handlers[] = {
+                0x7111, 0xCAD1, 0x2A29, 0x2DA1, 0x30F1, 0x3431, 0x375D
+            };
+            const unsigned h = id < 23 ? id - 11 : id - 21;
+            *reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(opt.event) + 4) |= 0x8000;
+            reinterpret_cast<Dispatch>(0x08120000u + handlers[h])(mgr, &opt.event);
+        } else
+            reinterpret_cast<Dispatch>(0x081576D9u)(mgr, &opt.event);
+        using Release = void (*)(Optional *);
+        reinterpret_cast<Release>(0x0811F941u)(&opt);
+        if (eof)
+            break;
+    }
 }
 
 extern "C" void np_proj_service(uint8_t *mgr)
@@ -1592,13 +2091,20 @@ extern "C" void np_proj_service(uint8_t *mgr)
         const bool playing = transport_running();
         const uint32_t into = pos & 0xFFu;      /* ticks into the step */
         /* not in the last step -- unless it is the only one */
-        if ((pl[3] & 0x80u) && (!playing || (into >= 16u && into < 64u && (left > 256u || length <= 256u)))) {
+        if ((pl[3] & 0x80u) && static_cast<uint8_t>(pl[0] - pl[1]) == 1u && (!playing || (into >= 16u && into < 64u && (left > 256u || length <= 256u)))) {
             const unsigned slot = pl[3] & 0x7Fu;
             pl[3] = 0u;
             reinterpret_cast<LoadFn>(0x0811F8DDu)(mgr, slot);
         }
-        if (pl[1] == pl[0] && (!playing || left <= kLead)) {
+        // Position only includes ticks the sequencer has already processed.
+        // Deduct a pending TIM5 backlog before admitting work this close to wrap.
+        auto *clock = reinterpret_cast<volatile const uint32_t *>(kTransport);
+        const int32_t pending = int32_t(clock[4] - clock[3]);
+        if (pl[1] == pl[0] && (!playing || (left >= kMinLead && left <= kMaxLead &&
+                                             pending <= int32_t(left - kMinLead)))) {
+            scan().replay <<= 1; // recorded by the exact read completing this request
             reinterpret_cast<ReplayFn>(0x08124055u)(mgr);
+            scan().replay = 0;
             mgr[0x18A] = 0u;                    /* and none queued from before */
             mgr[0x18C] = 0u;
             for (unsigned t = 0; playing && t < 2u; ++t) {
@@ -1720,25 +2226,22 @@ extern "C" void np_modnote_replay(uint8_t *mgr, uint32_t note, uint32_t layer)
 {
     using ProjectFn = uint8_t *(*)();
     using ResetFn = void (*)(uint8_t *, uint32_t);
-    using EvalFn = void (*)(uint8_t *, uint32_t, uint32_t);
     note &= 0xFFu;
     layer &= 0xFFu;
     mgr[0x1D0 + layer] = static_cast<uint8_t>(note);
     uint8_t *project = reinterpret_cast<ProjectFn>(0x0811621Du)();
     reinterpret_cast<ResetFn>(0x0811702Du)(project, layer);
-    for (const uint8_t *rec = *reinterpret_cast<uint8_t *const *>(mgr + 0x1BC);
-         rec != nullptr; rec = *reinterpret_cast<const uint8_t *const *>(rec)) {
-        if (rec[4] != note || rec[5] != 7u)
-            continue;
-        if (project[0x6034 + layer] != 0u)        /* the handler's own gate */
-            continue;
-        uint32_t slot = rec[6], local = rec[7];
-        if (slot >= 19u || local >= 9u)           /* a damaged project's record */
-            continue;
-        uint16_t raw = static_cast<uint16_t>(rec[8] | rec[9] << 8);
-        *reinterpret_cast<float *>(project + 0x4268 + layer * 0x180Cu + (slot * 9u + local) * 4u) =
-            static_cast<float>(raw);
-        reinterpret_cast<EvalFn>(0x08116D9Du)(project, slot, local);
+    auto apply = [&](const ParamRecord *rec) {
+        apply_mod_value(project, layer, rec->slot, rec->local, rec->value);
+    };
+    const auto &index = mod_index();
+    if (reinterpret_cast<uintptr_t>(mgr) == kProjectManager && note < 40 && index.cursor == 0u) {
+        for (unsigned i = 0; i < index.counts[note]; ++i)
+            apply(reinterpret_cast<const ParamRecord *>(kHeapBase + 4u * index.offsets[note][i]));
+    } else {
+        for (auto rec = first_param(mgr); rec; rec = rec->next)
+            if (rec->note == note && rec->type == 7 && rec->slot < 19 && rec->local < 9)
+                apply(rec);
     }
 }
 

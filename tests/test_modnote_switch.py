@@ -32,7 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sysemu
 from unicorn import UC_HOOK_CODE
-from unicorn.arm_const import UC_ARM_REG_IPSR
+from unicorn.arm_const import UC_ARM_REG_IPSR, UC_ARM_REG_R1
 from test_modnote_ui import booted
 
 IMAGE = 'build/firmware-patched.bin'
@@ -62,7 +62,8 @@ class Rig:
         self.m = m = booted(IMAGE)
         self.uc = uc = m.uc
         for a in restore:
-            uc.mem_write(a, stock[a - 0x08100000:a - 0x08100000 + 4])
+            length = 0x08120A84 - a if a == REPLAY_SITE else 4
+            uc.mem_write(a, stock[a - 0x08100000:a - 0x08100000 + length])
         uc.ctl_flush_tb()
         u32 = lambda a: struct.unpack('<I', bytes(uc.mem_read(a, 4)))[0]
         self.u32 = u32
@@ -184,8 +185,13 @@ def test_choke():
     events = []
     uc.hook_add(UC_HOOK_CODE, lambda u, a, s, d: level.append(f(E + 0x2F2C)),
                 begin=0x08115040, end=0x08115040)
-    uc.hook_add(UC_HOOK_CODE, lambda u, a, s, d: events.append(len(level)),
-                begin=0x08117A44, end=0x08117A44)
+    def note_on(u, *_):
+        ev = r.u32(u.reg_read(UC_ARM_REG_R1))
+        velocity, instrument, is_mod = u.mem_read(ev + 0x0F, 3)
+        if velocity and is_mod:
+            events.append((len(level), instrument))
+
+    uc.hook_add(UC_HOOK_CODE, note_on, begin=0x08117A44, end=0x08117A44)
     uc.ctl_flush_tb()
     kick, hat, hat2 = r.index(34), r.index(36), r.index(38)
     for slot, k, h in ((0, 0x3000, 0xD000), (9, 0x0800, 0xF800), (13, 0x0000, 0x0000),
@@ -204,7 +210,7 @@ def test_choke():
         n = len(level)
         c0 = chokes()
         m.press(second); m.settle(hold_ms, audio=1)
-        b = [e for e in events if e > n][0]
+        b, = [sample for sample, instrument in events if sample >= n and instrument == r.index(second)]
         return level[b:b + 700], chokes() - c0
 
     def onset(t):

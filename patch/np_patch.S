@@ -333,7 +333,11 @@ np_build_id:
     .word   np_led_smooth                /* +0x17C LED fade that converges */
     .word   np_list_sort                 /* +0x180 pattern store: sort if needed */
     .word   np_seq_worker                /* +0x184 ...and skip an idle pass */
+#if NP_EV_LOG
     .word   np_ev_trig                   /* +0x188 X-Env trigger, logged    */
+#else
+    .word   0
+#endif
     .word   np_morph_trig                /* +0x18C morph pattern's trigs gated */
     .word   np_project_gate              /* +0x190 paste waits for the QSPI queue */
     .word   np_midi_fanout               /* +0x194 MIDI out, per-port flow  */
@@ -369,6 +373,158 @@ np_led_level:
     .word   np_scan_press                /* +0x1FC KB key scanner: press edge   */
     .word   np_scan_release              /* +0x200 ...and release edge          */
 
+    .word   np_din_stamp_event           /* +0x204 DIN parser publication */
+    .word   np_din_clock_entry           /* +0x208 selected DIN F8 */
+    .word   np_project_read_slice        /* +0x20C queued read coroutine */
+
+    .word np_mn_insert, np_mn_erase, np_mn_iter_erase, np_mn_init, np_mn_destroy
+#if NP_FAST_REPLAY
+    .word np_note_eval_select            /* +0x224 hard note's parameter walk */
+#else
+    .word 0
+#endif
+#if NP_SYNC_LOAD
+    .word np_project_journal             /* +0x228 project journal reader */
+    .word np_project_map_value, np_clear_project_map, np_zero_buckets
+#else
+    .word 0, 0, 0, 0
+#endif
+#if NP_FAST_REPLAY
+
+/* 0x08116160, positive-velocity note start. r10 is saved by the stock
+ * prologue and first assigned after the 19 x 9 walk. Select its inner
+ * call once. All modulation sources below belong to main; the audio IRQ
+ * consumes the resulting parameters. Keep unusual FP inputs on stock. */
+.thumb_func
+np_note_eval_select:
+    add.w   r7, r0, #0x6000
+    ldr     r10, =(0x081156C4 | 1)
+    ldrb    r3, [r7, #-15]              /* primary bank is a Mod Note */
+    cbz     r3, 2f
+    ldr     r3, [r7, #0x4c]             /* morph exactly +0 */
+    cbnz    r3, 2f
+    ldrb    r3, [r7, #13]               /* secondary layer on its normal bank */
+    cbnz    r3, 2f
+    ldrb    r3, [r7, #-40]              /* no parameter ramp */
+    cbnz    r3, 2f
+    adr     r1, .Lnote_sources
+    movs    r6, #16
+1:  ldrsb   r2, [r1], #1
+    ldr     r3, [r7, r2]
+    lsls    r3, #1                       /* abs(source) < 2^30 */
+    cmp.w   r3, #0x9d000000
+    bhs     2f
+    subs    r6, #1
+    bne     1b
+    ldr     r10, =np_note_eval_flat
+2:  movs    r6, #0                       /* displaced outer loop setup */
+    b.w     0x08116166
+    .align 2
+.Lnote_sources:
+    .byte -52,-48,-44,-12,-8,0,4,16,20,28,32,56,60,64,68,72
+    .ltorg
+
+/* Both continuous layers have four modulation depths, FOLLOW and a lock
+ * offset in six consecutive tables spaced 171 words apart. If all twelve
+ * entries are zero, the finite secondary layer has weight zero and only
+ * the primary bank value survives. Discrete parameters select a layer
+ * before wrapping the integer; only zero is shared by every modulus.
+ * The first pass, ramp setters, VCO1 pitch history and rate-mode logic
+ * retain their exact effects. Here a match would take setValue's BX LR. */
+.thumb_func
+np_note_eval_flat:
+    add.w   r3, r1, r1, lsl #3
+    adds    r3, r2
+    cmp     r3, #0
+    beq     .Lnote_full                  /* (0,0) writes pitch history */
+    cmp     r2, #5
+    beq     .Lnote_full
+    add.w   r12, r0, r3, lsl #2
+    push    {r4-r7}
+    movw    r4, #0x3260
+    add     r4, r12
+    cmp     r2, #6
+    bhs     .Lnote_discrete
+    movw    r5, #0x180c                  /* layer stride */
+    movs    r7, #6
+.Lnote_depth:
+    ldr     r3, [r4]
+    ldr     r6, [r4, r5]
+    orrs    r3, r6
+    bne     .Lnote_fallback
+    add.w   r4, r4, #684
+    subs    r7, #1
+    bne     .Lnote_depth
+    ldr     r3, [r4, #1368]             /* A bank + 1368 = B's normal base */
+    lsls    r3, #1
+    cmp.w   r3, #0x9d000000
+    bhs     .Lnote_fallback
+    b       .Lnote_value
+.Lnote_discrete:
+    ldr     r3, [r4, #3420]             /* lock offset, 5 tables from 0x3260 */
+    cbnz    r3, .Lnote_fallback
+    movw    r4, #0x4268
+    add     r4, r12
+.Lnote_value:
+    vldr    s1, [r4]                     /* primary Mod Note bank */
+    vcvt.u32.f32 s0, s1
+    vmov    r5, s0
+    lsrs    r3, r5, #16
+    bne     .Lnote_fallback
+    cmp     r2, #6
+    blo     4f
+    cbnz    r5, .Lnote_fallback
+4:  movw    r4, #0x6074
+    ldr     r3, [r12, r4]
+    cbz     r3, .Lnote_fallback
+    vcvt.f32.u32 s0, s0, #16
+    vldr    s1, [r3, #12]
+    vcmp.f32 s1, s0
+    vmrs    APSR_nzcv, fpscr
+    bne     .Lnote_fallback
+    pop     {r4-r7}
+    bx      lr
+.Lnote_fallback:
+    pop     {r4-r7}
+.Lnote_full:
+    b.w     0x081156C4
+    .ltorg
+#endif
+
+/* Each hook replays the original store and restores r3 and NZCV.
+ * The manager constructor still uses LR; branch back without a BL. */
+.macro mn_dirty target
+    push {r3}
+    ldr r3, =(DIAG + D_MN_INDEX)
+    str r3, [r3]
+    pop {r3}
+    b.w \target
+.endm
+.thumb_func
+np_mn_insert:
+    adds r3, #1
+    str r3, [r4, #12]
+    mn_dirty 0x0812C3C6
+.thumb_func
+np_mn_erase:
+    subs r3, #1
+    str r3, [r4, #12]
+    mn_dirty 0x0812C566
+.thumb_func
+np_mn_iter_erase:
+    subs r3, #1
+    str r3, [r6, #12]
+    mn_dirty 0x0811E91C
+.thumb_func
+np_mn_init:
+    strd r5, r5, [r4, #444]
+    mn_dirty 0x0812197E
+.thumb_func
+np_mn_destroy:
+    strd r2, r2, [r5, #444]
+    mn_dirty 0x0811F766
+.ltorg
+
 /* ------------------------------------------------------------------ */
 /* Replaces "bl SystemInit" in Reset_Handler.  This is the first       */
 /* application code to run after .data/.bss are set up and before the  */
@@ -388,9 +544,10 @@ np_early:
     beq     2f
     movs    r0, #0                       /* cold boot: clear the block */
     movs    r3, #0
+    movw    r12, #D_SIZE
 1:  str     r0, [r2, r3]
     adds    r3, #4
-    cmp     r3, #D_SIZE
+    cmp     r3, r12
     blo     1b
     str     r1, [r2, #D_MAGIC]
 2:  /* Keep the previous boot's counters and DWT records where a later
@@ -2291,6 +2448,7 @@ np_polyat:
     .ltorg
 .endm
 
+#if NP_EV_LOG
     .thumb_func
     .align 2
     .global np_ev_put
@@ -2338,6 +2496,27 @@ np_ev_trig:
     .ltorg
 
 /* ------------------------------------------------------------------ */
+#endif
+/* DIN parser's r3 is the byte AFTER the one it just parsed, r2 is the
+ * byte and lr is a live zero. The producer can't reuse that raw slot
+ * until the consumer removes another byte (one slot always stays empty). */
+    .thumb_func
+np_din_stamp_event:
+    subs    r1, r3, #1
+    ubfx    r1, r1, #0, #9
+    ldr     r12, =(DIAG + D_DIN_RAW)
+    ldr     r1, [r12, r1, lsl #2]
+    add.w   r12, r12, #2048
+    ldr.w   r3, [r0, #0x404]
+    str     r1, [r12, r3, lsl #2]
+    b.w     0x0811A8BE
+    .ltorg
+
+    .thumb_func
+np_din_clock_entry:
+    mov     r1, r4                     /* MIDI object at realtime dispatch */
+    b.w     np_din_clock
+
 /* CRC-32 (IEEE, reflected), four bits at a time.                      */
 /*   r0 = start, r1 = length  ->  r0 = crc                             */
 /* ------------------------------------------------------------------ */

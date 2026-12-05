@@ -50,11 +50,11 @@ def expect_branch(image, md, address, mnemonic, target):
              (address, ins.mnemonic, got, target))
 
 
-def main():
+def main(image_path=None, syx_path=None):
     stock = (ROOT / "build/firmware.bin").read_bytes()
-    image_path = ROOT / "build/firmware-patched.bin"
+    image_path = Path(image_path) if image_path else ROOT / "build/firmware-patched.bin"
     image = image_path.read_bytes()
-    syx = (ROOT / "build/mono_V2.2.0r-patched.syx").read_bytes()
+    syx = (Path(syx_path) if syx_path else ROOT / "build/mono_V2.2.0r-patched.syx").read_bytes()
 
     if len(stock) != STOCK_SIZE:
         fail("stock image length is %d, want %d" % (len(stock), STOCK_SIZE))
@@ -74,8 +74,8 @@ def main():
     (early, late, wdg_hook, hardfault, memmanage, busfault, usagefault,
      sbrk, _diag, _diag_size) = struct.unpack_from("<10I", image,
                                                     blob_off + 0x10)
-    if (_diag, _diag_size) != (0x2000E400, 0x1C00):
-        fail("diagnostic block is 0x%08X/%u, want 0x2000E400/7168" %
+    if (_diag, _diag_size) != (0x2000E400, 0x6B68):
+        fail("diagnostic block is 0x%08X/%u, want 0x2000E400/0x6B68" %
              (_diag, _diag_size))
     expect_bytes(image, early & ~1, bytes.fromhex("08b5"),
                  "np_early preserves 8-byte call alignment")
@@ -87,6 +87,13 @@ def main():
      dma_irq, new_entry, delete_entry, malloc_lock, malloc_unlock,
      _main_service, note_hook, note_addr) = struct.unpack_from(
          "<14I", image, blob_off + 0x78)
+    md = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_LITTLE_ENDIAN)
+    stamp, clock, read_slice = struct.unpack_from('<3I', image, blob_off + 0x204)
+    expect_branch(image, md, 0x0811A8BA, 'b', stamp & ~1)
+    expect_branch(image, md, 0x0811B2FA, 'bl', clock & ~1)
+    expect_branch(image, md, 0x0810C054, 'bl', read_slice & ~1)
+    expect_branch(image, md, 0x0810C05A, 'beq', 0x0810C01A)
+    expect_branch(image, md, 0x0810C05C, 'b', 0x0810C064)
     wave_thunks = struct.unpack_from("<6I", image, blob_off + 0xB0)
     ui_switch, ui_begin = struct.unpack_from("<2I", image, blob_off + 0xCC)
     ui_helpers = struct.unpack_from("<6I", image, blob_off + 0xD4)
@@ -140,7 +147,6 @@ def main():
             fail("0x%08X profiled vector is 0x%08X, want Thumb 0x%08X" %
                  (address, got, target))
 
-    md = Cs(CS_ARCH_ARM, CS_MODE_THUMB | CS_MODE_LITTLE_ENDIAN)
     for site, thunk in zip((0x0811C69E, 0x0811129A, 0x08110ABA,
                            0x0811271E, 0x08112952, 0x08112F34, 0x0811255A), xenv_thunks):
         expect_branch(image, md, site, 'b', thunk & ~1)
@@ -262,6 +268,10 @@ def main():
     expect_branch(image, md, 0x08116D30, 'b', note_start & ~1)
     expect_branch(image, md, 0x0811503C, 'bl', dsp_sample & ~1)
     expect_branch(image, md, 0x081209F4, 'b', modnote_replay & ~1)
+    select, = struct.unpack_from('<I', image, blob_off + 0x224)
+    expect_branch(image, md, 0x08116160, 'b', select & ~1)
+    expect_bytes(image, 0x08116164, bytes.fromhex('00bf'), 'hard note dispatch padding')
+    expect_bytes(image, 0x08116172, bytes.fromhex('5ffa84f4d047'), 'hard note calls selected evaluator')
     # CH: the instrument-switch fade (off when its sample count is 0)
     cnote_entry, noteoff_entry, choke_samples = struct.unpack_from('<3I', image, blob_off + 0x1AC)
     if choke_samples:
@@ -305,6 +315,13 @@ def main():
     # PL: a project load while playing waits for the pattern's end
     load_request, load_done, proj_service, save_gate = struct.unpack_from('<4I', image, blob_off + 0x1D8)
     if at(image, 0x08149DC6, 4) != at(stock, 0x08149DC6, 4):
+        journal, lookup, clear_map, zero = struct.unpack_from('<4I', image, blob_off + 0x228)
+        expect_branch(image, md, 0x08123CC0, 'b', journal & ~1)
+        expect_branch(image, md, 0x0812C494, 'b', lookup & ~1)
+        expect_bytes(image, 0x081241B0, bytes.fromhex('3046'), 'clear gets manager in r6')
+        expect_branch(image, md, 0x081241B2, 'bl', clear_map & ~1)
+        expect_branch(image, md, 0x081241B6, 'b', 0x08124206)
+        expect_branch(image, md, 0x0812C3E6, 'bl', zero & ~1)
         expect_branch(image, md, 0x08149DC6, 'bl', load_request & ~1)
         expect_branch(image, md, 0x08119A70, 'bl', proj_service & ~1)
         expect_branch(image, md, 0x081516A2, 'bl', save_gate & ~1)
@@ -406,6 +423,7 @@ def main():
              (0x0814A314, 4), (0x0814A33C, 4), (0x0814A358, 4),
              (0x0814A374, 4), (0x0814A390, 4), (0x0814A3AC, 4),
              (0x0814A734, 4), (0x08143C14, 4),
+             (0x0811A8BA, 4), (0x0811B2FA, 4), (0x0810C054, 10),
              (0x0811C69E, 4), (0x0811129A, 4), (0x08110ABA, 4),
              (0x0811271E, 4), (0x08112952, 4), (0x08112F34, 4), (0x0811255A, 4),
              (0x08112DDA, 4), (0x0810A002, 4), (0x0810A11E, 4), (0x0810A166, 8),
@@ -472,6 +490,15 @@ def main():
             fail("0x%08X: the hole's spare bytes are not udf" % base)
         spans = spans + ((base, end - base),)
     filled = {row['base'] for row in holes}
+    # Remaining H4 holes start at original switch arms, rather than at
+    # entry+4. Prove the arm belongs to the disabled dispatch and that it
+    # cannot be entered through its predecessor.
+    wave_arms = {}
+    for site, target in zip((0x0811C6E0, 0x0811C892, 0x081112F8, 0x08111508,
+                             0x08110B18, 0x08110D34), wave_thunks):
+        table = site + 10
+        for offset in at(stock, table, 4):
+            wave_arms[table + 2 * offset] = (site, 'b', target)
     if 0x08144770 in filled:
         for address in (0x08144CBC, 0x0811EC7E):          # the next function, the one caller
             expect_bytes(image, address, at(stock, address, 4), 'HL: stock around the hole')
@@ -480,7 +507,46 @@ def main():
     # a hole is filled only with the patch that makes it dead: its entry
     # branches into the blob, or its one caller was redirected
     entry_of = {0x0811A904: (0x08119A2C, 'bl', midi_fanout), 0x08110330: (0x08108D4A, 'bl', usb_rx_put)}
+    if at(image, 0x081241B0, 8) != at(stock, 0x081241B0, 8):
+        entry_of.update({base: (0x081241B2, 'bl', clear_map) for base in (0x081241B8, 0x08124316)})
+        expect_branch(image, md, 0x08124314, 'b', 0x081240F8)
+    if 0x0811F67C in filled:
+        entry_of[0x0811F67C] = (0x08123CC0, 'b', journal)
+    entry_of.update(wave_arms)
+    # These switch arms are preceded by a literal pool, reached only as data.
+    pool_exit = {0x0811C7E8: (0x0811C7CE, 0x0811C714),
+                 0x08110C7C: (0x08110C60, 0x08110B4C)}
+    # All incoming stock branches enter from overwritten dispatch/arm bytes.
+    # Their original TBH tables remain live and must keep targeting outside.
+    cold = {
+        0x08111786: (0x08111828, 0x081112F8, (0x0811116A, 0x081111EE),
+                     (0x081115DA, 0x08111594, 0x08111562, 0x08111534, 0x08111324)),
+        0x08110FC0: (0x08111062, 0x08110B18, (0x08110984, 0x08110A08),
+                     (0x08110E1E, 0x08110DD8, 0x08110DA6, 0x08110D60, 0x08110B44)),
+        0x0811CAD0: (0x0811CAF4, 0x0811C6E0, (0x0811C56E, 0x0811C5F2), (0x0811C9C4, 0x0811C83A)),
+        0x0811CAFE: (0x0811CBA4, 0x0811C6E0, (0x0811C56E, 0x0811C5F2),
+                     (0x0811C92E, 0x0811C8FC, 0x0811C8BE, 0x0811C70C, 0x0811C6E2)),
+    }
+    for base, (end, site, tables, edges) in cold.items():
+        if base not in filled:
+            continue
+        entry_of[base] = (site, 'b', wave_thunks[(0x0811C6E0, 0x081112F8, 0x08110B18).index(site)*2])
+        assert next(md.disasm(at(stock, base-2, 2), base-2)).mnemonic == 'b'
+        for edge in edges:
+            assert site <= edge < site + 4 or any(row['base'] <= edge < row['end'] for row in holes)
+        for tbh in tables:
+            offsets = struct.unpack('<5H', at(image, tbh+4, 10))
+            assert all(not base <= tbh+4+2*x < end for x in offsets)
     for base in filled:
+        if base in pool_exit:
+            site, target = pool_exit[base]
+            expect_branch(image, md, site, 'b', target)
+            expect_bytes(image, site+2, at(stock, site+2, base-site-2), 'preserved literal pool')
+        elif base in wave_arms:
+            prev = next(md.disasm(at(stock, base - 2, 2), base - 2), None)
+            if prev is None or not (prev.mnemonic == 'b' or
+                                    (prev.mnemonic == 'pop' and 'pc' in prev.op_str)):
+                fail("0x%08X: stock code could fall through into the waveform arm" % base)
         if base in entry_of:
             site, kind, target = entry_of[base]
             expect_branch(image, md, site, kind, target & ~1)
@@ -488,6 +554,13 @@ def main():
             ins = next(md.disasm(at(image, base - 4, 4), base - 4, 1), None)
             if ins is None or ins.mnemonic not in ('b', 'b.w') or not int(ins.op_str.strip('# '), 0) >= 0x08175200:
                 fail("0x%08X: the instruction before the hole is not a branch into the blob" % base)
+    sites = (0x0812C3C2, 0x0812C562, 0x0811E918, 0x0812197A, 0x0811F762)
+    for site, target in zip(sites, struct.unpack_from('<5I', image, blob_off + 0x210)):
+        expect_branch(image, md, site, 'b', target & ~1)
+    spans += tuple((site, 4) for site in sites)
+    if at(image, 0x08123CC0, 4) != at(stock, 0x08123CC0, 4):
+        spans += ((0x08123CC0, 4), (0x0812C494, 4), (0x081241B0, 8), (0x0812C3E6, 4))
+    spans += ((0x08116160, 6), (0x08116172, 6))
     allowed = {address + i for address, length in spans for i in range(length)}
     changed = {BASE + i for i, (a, b) in enumerate(zip(stock, image)) if a != b}
     unexpected = sorted(changed - allowed)
@@ -514,4 +587,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(*sys.argv[1:]))

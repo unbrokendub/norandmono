@@ -49,6 +49,8 @@
  */
 
 #include <stdint.h>
+#include "np_sync.h"
+#include "np_diag.h"
 
 /* What X-Mod type 3 hangs its ratio on: 0 the played note, 1 VCO1's live
  * pitch coordinate.  np_patch.S reads the same switch and the two must
@@ -115,45 +117,10 @@ typedef float (*ParamValueFn)(void *project, unsigned index);
  * handler does at 0x0811CCD6. */
 constexpr uintptr_t kDefaultRetrig = 0x0811BA3Du;
 
-/* Twelve sync divisions.  Eleven come from the stock table of fifteen at
- * 0x0815F320, including the restored dotted quarter.  The dotted eighth
- * is new.  In knob order:
- *
- *     1/1.  1/1  1/2.  1/2  1/4.  1/4  1/8.  1/4T  1/8  1/8T  1/16  1/32
- *
- * twelve detents of 8.3 % each instead of fifteen of 6.7 %, and every one
- * of them has a whole number of MIDI pulses per cycle, so the fractional
- * realignment case is gone.
- *
- * The values are engine ticks per cycle (a quarter note is 1024).  The eleven
- * stock ones are the same floats as the stock table, bit for bit: 2048/3
- * and 1024/3 round to exactly the stock 682.6667 and 341.3333.
- *
- * Adding 1/4 dotted changes the old detent centres too. np_mnrand.cpp
- * encodes the new centres explicitly to preserve its recipes' divisions.
- * Saved raw Rate values retain their value, but can select another division. */
-constexpr unsigned kDivCount = 12u;
-const float kDivTicks[kDivCount] = {
-    6144.0f, 4096.0f, 3072.0f, 2048.0f, 1536.0f, 1024.0f, 768.0f,
-    2048.0f / 3.0f, 512.0f, 1024.0f / 3.0f, 256.0f, 128.0f,
-};
-
-/* Where a division's boundaries fall, counted in MIDI clock pulses.
- *
- * The F8 handler at 0x08118B00 keeps a double accumulator at transport+0x18,
- * truncates it to u32 and passes that as `pos`, then adds 42.666666... to
- * it (the literal at 0x08118D68 is exactly 128/3).  So one quarter note is
- * 24 * 128/3 = 1024 engine ticks, and each period is division / (128/3).
- * All twelve are whole numbers: 1/4 dotted is 36 pulses, 1/8 dotted 18. */
-const uint16_t kPulseNumerator[kDivCount] = {
-    144u, 96u, 72u, 48u, 36u, 24u, 18u, 16u, 12u, 8u, 6u, 3u,
-};
-
-/* The accumulator advances by 128/3 per pulse and `pos` is its floor, so
- * the pulse index comes back exactly: pos is within one of n * 128/3, and
- * 3/128 is far smaller than half a unit. */
-constexpr uint32_t kPulseAdvNum = 128u;
-constexpr uint32_t kPulseAdvDen = 3u;
+/* The transport uses 1024 ticks per quarter and MIDI uses 24 clocks.
+ * One clock is exactly 128/3 transport ticks. */
+constexpr uint32_t kTicksNumerator = 128u;
+constexpr uint32_t kTicksDenominator = 3u;
 
 /* transport: float tick rate used as the numerator of the rate expression */
 constexpr unsigned kTransportRate = 0x04u;
@@ -238,50 +205,23 @@ inline float    &f32(void *p, unsigned o) { return *reinterpret_cast<float    *>
 inline void    *&pp (void *p, unsigned o) { return *reinterpret_cast<void    **>(reinterpret_cast<char *>(p) + o); }
 inline void     *lfo_of(void *owner)      { return reinterpret_cast<char *>(owner) + kLfo; }
 
-/* Apply any encoder delta the UI queued, exactly as the stock handler does
- * at 0x0811CC7C, then return the division for the resulting index.
- * Returns 0 when the slot is not in synced mode. */
-inline float division_of(void *owner, bool consume_delta,
-                         unsigned *selected_index = nullptr)
+inline unsigned sync_period(float knob)
 {
-    if (u8(owner, kMode) != 1u)
-        return 0.0f;
-
-    if (consume_delta && u32(owner, kPending) != 0u) {
-        f32(owner, kValue) += f32(owner, kDelta);
-        u32(owner, kPending) -= 1u;
-    }
-
-    float v = f32(owner, kValue);
-    /* G2: the stock code lets an index of 15 through and reads past the
-     * table.  Clamp instead. */
-    if (!(v > 0.0f))
-        v = 0.0f;
-    unsigned idx = static_cast<unsigned>(v * static_cast<float>(kDivCount));
-    if (idx >= kDivCount)
-        idx = kDivCount - 1u;
-    if (selected_index != nullptr)
-        *selected_index = idx;
-
-    return kDivTicks[idx];
+    if (!(knob > 0.0f))
+        return np_sync::periods[0];
+    if (knob >= 1.0f)
+        return np_sync::periods[np_sync::count - 1];
+    return np_sync::periods[static_cast<unsigned>(knob * np_sync::count)];
 }
 
-inline bool division_boundary(uint32_t pos, unsigned idx)
+inline uint32_t clock_from_ticks(uint32_t pos)
 {
-    /* Do not spell this as (pos * 3 + 64) / 128.  `pos` is a cumulative
-     * transport position and that product wraps after 33,554,432 MIDI
-     * clocks (about eight days at 120 BPM), making every division jump to
-     * the wrong phase.  Split quotient and remainder so every intermediate
-     * remains in range for the full uint32_t lifetime of the transport. */
-    const uint32_t pulse =
-        (pos / kPulseAdvNum) * kPulseAdvDen +
-        ((pos % kPulseAdvNum) * kPulseAdvDen + kPulseAdvNum / 2u) /
-            kPulseAdvNum;
-    /* Fractions are reduced: gcd(24,5) and gcd(3,2) are both one.  Their
-     * common-grid condition therefore reduces to pulse % numerator == 0;
-     * retaining the denominator would only compile another UDIV into this
-     * 24-PPQN hot path. */
-    return pulse % kPulseNumerator[idx] == 0u;
+    /* The F8 handler passes its accumulator rounded down to whole ticks.
+     * Recover the nearest clock. Splitting the product keeps the full
+     * 32-bit transport range without multiplying a large position by 3. */
+    return (pos / kTicksNumerator) * kTicksDenominator +
+           ((pos % kTicksNumerator) * kTicksDenominator + kTicksNumerator / 2u) /
+               kTicksNumerator;
 }
 
 inline float transport_rate()
@@ -406,16 +346,9 @@ void xmod_apply(void *self, unsigned mode)
 
     case kTypeSync: {
         u8(owner, kAudioOn) = kAudioOff;
-        float v = rate;
-        if (!(v > 0.0f))
-            v = 0.0f;
-        unsigned idx = static_cast<unsigned>(v * static_cast<float>(kDivCount));
-        if (idx >= kDivCount)
-            idx = kDivCount - 1u;
-        /* through kDivTicks, exactly as division_of does -- indexing the
-         * stock table directly here would make the parameter handler and
-         * the clock tick disagree about what a knob position means */
-        out = transport_rate() / kDivTicks[idx];
+        const float clocks_per_second = transport_rate() *
+            (static_cast<float>(kTicksDenominator) / kTicksNumerator);
+        out = clocks_per_second / sync_period(rate);
         break;
     }
 
@@ -551,22 +484,16 @@ extern "C" const float np_ratio_offset[kRatioCount] = {
 extern "C" void np_mod_tick(void *slot, uint32_t pos)
 {
     void *owner = pp(slot, kSlotOwner);
-    unsigned division_index = 0u;
-    /* Preserve CParam's stock ramp semantics: one queued interpolation step
-     * per invocation.  This hook is reached once per external MIDI F8, i.e.
-     * 24 times per quarter note.  Deferring the step to a musical boundary
-     * makes the control response depend on the selected division and can
-     * delay one step by 192 clocks (eight quarter notes at 2/1). */
-    float division = division_of(owner, true, &division_index);
-    if (division <= 0.0f)
-        return;                       /* not a synced slot */
+    if (u8(owner, kMode) != kTypeSync)
+        return;
 
-    const bool boundary = division_boundary(pos, division_index);
-
-    /* MIDI clock reaches this function on every F8.  Rate refresh happens
-     * later in the stock F8 path through the indirect local-5 parameter
-     * walker; only phase restart belongs here. */
-    if (!boundary)
+    /* Keep one encoder ramp step per synced tick, even between boundaries. */
+    if (u32(owner, kPending) != 0u) {
+        f32(owner, kValue) += f32(owner, kDelta);
+        u32(owner, kPending) -= 1u;
+    }
+    const unsigned period = sync_period(f32(owner, kValue));
+    if (clock_from_ticks(pos) % period != 0u)
         return;
 
     /* original phase reset, including the override dispatch */
@@ -578,8 +505,14 @@ extern "C" void np_mod_tick(void *slot, uint32_t pos)
         return;
     }
 
+    const float elapsed = *reinterpret_cast<volatile float *>(0x2000E400u + D_DIN_LAG);
+    float phase = kPhaseStart;
+    if (elapsed > 0.0f) {
+        const float cycles = elapsed / static_cast<float>(period);
+        phase += cycles - static_cast<unsigned>(cycles);
+    }
     for (unsigned i = 0u; i < 6u; ++i)
-        f32(owner, kPhase[i]) = kPhaseStart;
+        f32(owner, kPhase[i]) = phase;
     u8(owner, kFlagA) = 1u;
     u8(owner, kFlagB) = 1u;
 

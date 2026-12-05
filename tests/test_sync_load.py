@@ -9,8 +9,7 @@ on 1, C on 5, E on 9, G on 13, B on 16, A elsewhere), and LOAD + SEQ 1
 brings slot 0 back:
 
   1. mid-pattern: the old project plays every one of its remaining steps,
-     evenly -- the slot's read (one polled 512 KB HAL receive, ~63 ms on the
-     unit) starts just after a step's notes, not where it would hold up the
+     evenly -- the slot's read (512 transfers of 1 KiB) starts just after a step's notes, not where it would hold up the
      next step -- and its last step's note too; the replay lands in the last
      step after that note, and the new project's step 1 falls on the old
      grid, then keeps it;
@@ -180,8 +179,8 @@ def mid_pattern():
           [n for _, n in old][-10:], [A, A, E, A, A, A, G, A, A, B])
     check('evenly, through the request and the read: gaps %s ms' % gaps([t for t, _ in old]),
           all(115 <= g <= 135 for g in gaps([t for t, _ in old])), True)
-    check('the read starts just after a step, not in the last (tick %s)' % [p for _, p in read],
-          (len(read), bool(read) and 16 <= read[0][1] % 256 < 64 and read[0][1] < 3840), (1, True))
+    check('the read starts just after a step, not in the last (tick %s)' % [p for _, p in read[:1]],
+          (len(read), bool(read) and 16 <= read[0][1] % 256 < 64 and read[0][1] < 3840), (512, True))
     check('one replay, in the last step after its note (tick %s)' % [p for _, p in rep],
           (len(rep), bool(rep) and 4096 - 224 <= rep[0][1] < 4096), (1, True))
     check('step 1 of the new project on the grid: %.0f ms (%.0f expected)' % (new[0][0], boundary),
@@ -200,9 +199,9 @@ def stopped():
     asked = r.load()
     m.settle(400)
     rep = r.of('replay')
-    check('replayed %.0f ms after the request, no synced request counted' % (rep[0][0] - asked if rep else -1),
+    check('replayed %.0f ms after the request, one panel read completed' % (rep[0][0] - asked if rep else -1),
           (len(rep), bool(rep) and rep[0][0] - asked < 300, bytes(m.uc.mem_read(D_PLOAD, 4))),
-          (1, True, b'\0\0\0\0'))
+          (1, True, b'\x01\x01\x01\x00'))
     m.tap(27); m.settle(20); m.settle(2100); m.tap(27); m.settle(20)
     check('it plays the loaded project: %s' % [n for _, n in r.notes()], set(n for _, n in r.notes()), {D})
 
@@ -264,7 +263,7 @@ def late():
     check('asked in the last step, after its note (tick %d)' % req[0][1], 3840 + 16 <= req[0][1] < 4096, True)
     one_more = [n for _, n in r.notes(asked, t0 + 3 * period - 50)]
     first_new = [t for t, n in r.notes(t0 + 3 * period - 50)]
-    check('the read waits for the next pass (at %s)' % [round(t - (t0 + 2 * period)) for t, _ in read],
+    check('the read waits for the next pass (at %s)' % [round(t - (t0 + 2 * period)) for t, _ in read[:1]],
           bool(read) and read[0][0] > t0 + 2 * period, True)
     check('the old project plays that pass whole: %d notes, last %s' % (len(one_more), one_more[-1:]),
           (len(one_more), one_more[-1:]), (16, [B]))
@@ -284,7 +283,7 @@ def one_step():
     rep, read = r.of('replay'), r.of('read')
     length = struct.unpack('<H', bytes(m.uc.mem_read(SEQ + 0x60, 2)))[0]
     m.tap(27); m.settle(20)
-    check('the read starts while playing (ticks %s)' % [p for _, p in read], len(read), 1)
+    check('the read starts while playing (ticks %s)' % [p for _, p in read[:1]], len(read), 512)
     check('one replay, before the step ends (tick %s)' % [p for _, p in rep],
           (len(rep), bool(rep) and 32 <= rep[0][1] < 256), (1, True))
     check('the loaded project (16 steps) plays: length %d ticks' % length, length, 4096)

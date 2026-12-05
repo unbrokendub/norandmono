@@ -13,6 +13,194 @@ make test-patch-static # inspect image, branch targets and SysEx without Unicorn
 make test-patch      # run every injected entry point under emulation (when Unicorn works)
 ```
 
+### Large project switching (p81)
+
+The expensive part of a live slot change was rebuilding the project after
+the QSPI read finished. On p80 a save with 4,320 Mod Note values delayed
+the first note by 925.67 ms on the loaded DIN-slave emulator bench. The
+read itself had already finished before that downbeat.
+
+During playback the panel reads the 512 KiB slot in 1 KiB transfers. Each
+completed transfer indexes consecutive patch and sequence records for up
+to 64 patterns. A record split across two transfers resumes when its last
+byte arrives. Only a complete indexed read can use those ranges, during
+the scheduled restore of that same slot. The first record of each section
+still goes through the stock directory builder. Inactive sections can
+then advance over verified adjacent records in one operation. Active
+step additions use the registered payload decoders and the original
+ordered sequencer insertion. Other step operations retain their native
+handlers. The firmware reads and writes the original project format.
+
+The restore clears the old parameter map in one traversal. Dense maps
+allocate standard 16-byte nodes in pages of 112 from the D2 heap. Empty
+pages return to the heap. Mod Note values go directly into the native map
+and selected sound layers receive their normal parameter callbacks. A
+late read or pending transport ticks can defer the swap by another pass.
+The admission window is 192–224 ticks before the end of the old pattern,
+with 1,024 ticks per quarter note.
+
+The regression bench drives DIN Start and Clock through USART1 at 180 BPM,
+with 6,000 foreground instructions per 250 µs of simulated time. It records
+the primary sequencer note request and the return from applying its pitch.
+The time resolution is 0.25 ms. Another check compares two consecutive
+restores with the original reader, including both layers' sequence lists,
+all five sequence event types, parameter values, map order, the pattern
+directory, duplicate records, reset values and temporary Mod Note 40.
+
+The standard p81 build gave these offsets from the expected downbeat
+with the audio IRQ disabled in the timing harness. The dense instrument
+uses 171 saved parameters. The 64-pattern fixture adds 63 sections,
+including the active morph pattern, with 64 stored positions per added
+section. The playing pattern is 16 steps long.
+
+| Outgoing → incoming | First sequencer request | First note parameters applied |
+| --- | ---: | ---: |
+| 0 → 0 Mod Note values, ordinary first note | +0.17 ms | +4.92 ms |
+| 0 → 4,320 values, ordinary first note | +0.17 ms | +5.67 ms |
+| 6,840 → 6,840 values, 64 patterns, ordinary first note | +0.42 ms | +6.42 ms |
+| 0 → 171 values, same two active patterns and first Mod Note | +0.17 ms | +7.67 ms |
+| 6,840 → 6,840 values, 64 patterns, same first Mod Note | +0.42 ms | +10.92 ms |
+
+All 16 outgoing notes were delivered in order. In the 64-pattern case the
+old pattern's final B arrived at +2.00 ms. For the dense first Mod Note,
+103 of the 6,840 values had entered the background note index when the
+first note request arrived. The cold playback path therefore still walks
+the map.
+
+A separate run enabled the audio/CV interrupt and sampled the rendered
+VCA control value at 0x08115040. The first rising sample of the same
+171-parameter instrument arrived 11.42 ms after the downbeat in the
+two-pattern control and 14.92 ms in the full 64-pattern switch, a
+3.50 ms difference. The sequencer requests were at +0.17 and +0.42 ms,
+respectively. These are emulated CV timings. Measuring the physical
+attack requires recording the analog output against the incoming clock.
+
+```sh
+build/venv/bin/python tests/test_large_project_load.py build/firmware-patched.bin 6840 6840 --patterns --mod-note --cv
+```
+
+### Hard note refresh (p80)
+
+The Mod Note replay still applies every record in stock order. It may
+change the running sound before the gate opens. At the second pass,
+`0x08116160` selects an evaluator for this positive-velocity note and
+`0x08116176` calls it. The stock function saves r10 and first assigns it
+after the walk, so the selection fits in a register for the whole note.
+The first pass, held-note path and project format keep their p79 behaviour.
+
+The shortcut applies to a primary Mod Note at zero morph with a normal
+secondary bank, bounded modulation inputs and no parameter ramp. For a
+continuous parameter it verifies the four modulation depths, FOLLOW and
+the lock offset on **both** layers, and checks the inactive base is finite
+and bounded. For a discrete parameter only a zero result with no active
+lock qualifies. It skips a call only if the resulting normalized value
+equals the CParam's current value, the original setter's early return.
+VCO1 pitch keeps its history write, and the LFO rate keeps its mode-specific
+calculation. The shortcut allocates no RAM and masks no interrupts.
+`--no-fast-replay` restores the stock replay and both stock refresh sites.
+
+Standard p79 and p80 ran the same 40-instrument project under external DIN
+at 180 BPM. Each run played all 64 alternating sixteenth notes. Median and
+maximum simulated times below are from the grid to the first rising VCA
+sample, excluding the initial hit from silence.
+
+| Kit and main instructions per 250 µs | p79 median / max | p80 median / max |
+| --- | --- | --- |
+| Generated kit, 20,000 | 1.67 / 1.75 ms | 1.42 / 1.50 ms |
+| Generated kit, 6,000 | 3.17 / 3.50 ms | 2.67 / 3.00 ms |
+| 110 and 109 saved values on the two instruments, 6,000 | 3.92 / 4.50 ms | 3.17 / 4.00 ms |
+
+On both dense notes the second walk visited 171 parameters, skipped 131
+and ran the full evaluator for 40. Of the 131 skipped calls, 74 concerned
+parameters already evaluated by the same note's replay.
+
+With the audio interrupt boundaries held fixed, the first 32 frames of
+all 31 CV outputs matched on the tested keyboard switch. The differential
+test checks setter order, ramp state, the VCO1 pitch log and output frames.
+It also checks an octave change with filter keytracking and a 2048-unit
+step lock against their actual cutoff values. On an isolated settled note
+the walk took 22,287 instructions versus 35,171. With the first modulation
+depth set on every parameter it took 33,838 versus 35,171. Active morph
+and normal notes used the original evaluator, adding seven and five
+instructions respectively in those examples. Physical output timing
+requires an on-device measurement.
+
+### Indexed Mod Note playback (p79)
+
+The stock project parameter map is at manager +0x1B4. Each node has a
+four-byte key, a 16-bit value at +8 and a cached hash at +12. P78 traverses
+the full map for each Mod Note. P79 records each playable instrument's
+nodes in their original traversal order. It reads their live values and
+calls the same parameter evaluator in that order on each attack. The
+temporary instrument numbered 40 uses the existing linear path. The
+bank reset, restore gate, parameter smoothing and 32-sample fade keep
+their existing behaviour.
+
+Insert/rehash at 0x0812C3C2, erase by key at 0x0812C562, erase by
+iterator at 0x0811E918, construction at 0x0812197A and destruction at
+0x0811F762 invalidate the index. Main rebuilds up to 64 nodes per pass.
+A note arriving during this work immediately uses the p78 traversal.
+A replacement value in a live node is visible without a rebuild. A
+nonrepresentable address or excess number of records selects the linear
+path until the next structural change.
+
+The index occupies 13,724 bytes in DTCM at 0x20010C40. Each reference is
+a word offset into the 256 KiB D2 region containing the normal heap and
+the fixed pools. The last index byte is at 0x200141DB, leaving 48,676
+bytes to the top of the stack. Project files retain the stock layout.
+Flash space comes from ten 50-byte prefixes of the waveform arms already
+bypassed by H4. The halfword reference scan on p78 finds zero external
+references in each prefix, including literal loads. Packing requires H4.
+
+A/B on the standard images used an external DIN clock at 180 BPM,
+four passes of a 16-step pattern, a 40-sound kit and the same project
+records in both runs. The first attack from silence is excluded from
+the timings. Each pair below gives median / maximum simulated
+milliseconds from the step grid to the first rising VCA sample.
+
+| Project and foreground instruction budget per 250 µs | p78 | p79 |
+| --- | --- | --- |
+| Generated kit, 20,000 | 1.67 / 1.75 | 1.67 / 1.75 |
+| Same kit, 6,000 | 3.42 / 3.75 | 3.17 / 3.50 |
+| Kit with 110 and 109 saved parameters on the two sounds, 6,000 | 3.92 / 4.75 | 3.92 / 4.50 |
+
+All six runs played the expected 64 notes. On the first kit, direct
+instrumentation of the complete parameter replay counted 12,096 to
+7,243 instructions on instrument 16 and 10,295 to 5,412 on instrument
+17. On the dense pair the counts were 36,253 to 31,664 and 35,670 to
+31,066. Wall time at the physical output requires an on-device measurement.
+
+`tests/test_modnote_index.py` compares the order, stored values, and
+evaluator calls against the project's original linked list. It exercises
+in-place edits, erasure and reinsertion with an unchanged map size,
+interruption of a partial rebuild by deletion of its next node, both
+layers and a project save/reload. The keyboard fade regression now selects
+the requested Mod Note by ID and nonzero velocity at 0x08117A44.
+
+### DIN slave timing (p78)
+
+DIN realtime events retain FIFO order. USART1 records CYCCNT alongside
+the accepted raw byte. The parser at `0x0811A8BA` copies that slot's time
+to the parsed event slot before publication. At `0x0811B2FA` the selected
+DIN handler uses elapsed cycles across the latest four intervals, with a
+shorter window at acquisition. A new Start or a gap over one second
+restarts acquisition. USB retains the stock handler. The first F8 that
+starts play establishes beat zero.
+
+Each DIN F8 disciplines the TIM5 tick target, hold count and sub-tick
+counter. The default synced LFO retrigger advances its phase by the age of
+the boundary. The stock step worker still runs in main. The project's
+queued read coroutine at `0x0810C054` yields after each 1024 bytes in DIN
+mode. It retains its queue entry and delivers the completion after the
+last read. Playing requests apply at the eligible pattern boundary after
+completion. The final project journal replay still runs synchronously.
+
+`tests/test_din_slave.py` feeds the USART vector and checks delayed batches,
+counter and ring wrap, the TIM5 position and the actual LFO phase. Its
+second scenario programs notes from the panel, sends DIN clocks, then
+observes note callbacks in the ordinary main loop during a full slot
+read. Time in this test is simulated.
+
 **Flashed and running on hardware (2026-09-01).** The rate-following part of
 the synced LFO fix is confirmed on the unit: a synced X-Mod stays locked
 after an internal tempo change. The external MIDI F8 phase-gate correction
@@ -1102,6 +1290,58 @@ boundaries on purpose and could not see it.  The hold path now compares
 at every block offset.  Cost +75..+144 instructions per audio block.
 
 ---
+
+## SP: sampling variant (p76 — 2026-12-02)
+
+Optional `tools/patch.py build --sample-pack`, for a personal sample library.
+The flag defines `NP_SAMPLE_PACK=1`; an ordinary build retains p75's
+generator and loudness policy. All existing 54 recipes, group selection,
+normal-mode patch generation, individual mod notes, kits and whole sets
+use the variant. Existing saved sounds are not modified on load or play.
+
+- `Gen::range(a,b)` expands the ordered interval by `(b-a)/2` at each end,
+  clamped to 0..65535. Normal p75 uses `(b-a)*3/10`. Thus 50% means half
+  the original raw-knob range outside EACH recipe bound (twice the total
+  original width before clipping), not a 50% change in physical frequency,
+  time or every knob. Fixed values, discrete modes/routing, and the exact
+  oscillator tune/detune draws keep their recipe semantics.
+- After recipe/spice/kit processing, tempo fitting and filter conditioning,
+  draw one integer semitone offset uniformly from -24 through +24, inclusive.
+  Move both oscillator base tunings and cutoff by that same offset. Reduce
+  the common offset if needed to fit all three raw parameter ranges, so
+  independent clipping does not detune the oscillators against each other.
+  The existing physical frequency/table limits still apply. The offset is
+  chromatic even with a scale selected; the bass C1 floor does not constrain
+  this final shift. This is a new choice per generated sound, not per trigger.
+- Plain audio-rate X-Mods already follow VCO1. Note-based RATIO X-Mods are
+  moved to the closest available table ratio in log-frequency space,
+  searching all 128 entries because the two-bank seam is nonmonotonic.
+  This is approximate transposition and saturates at the available ratios;
+  it does not promise identical FM timbre at every offset. With
+  `--xmod-follow-osc1`, ratio rates stay unchanged because they already
+  track the transposed oscillator. Free/synced LFO rates stay unchanged.
+- Skip the loudness predictor and its volume/depth rescaling. Keep the
+  recipe-drawn Volume and its modulation amounts. The unused predictor and
+  exponential approximation are excluded from this variant, freeing flash.
+  All added work runs during generation in main, with bounded loops, no
+  new heap allocation, saved format, or audio/IRQ work.
+
+Built with:
+
+```bash
+build/venv/bin/python tools/patch.py build --sample-pack
+```
+
+The output uses a `-sample-pack` suffix so the normal `.bin`/`.syx` files
+are not overwritten. Intermediate object/ELF files are shared; the final
+sample-pack ELF, sources and provenance are copied under
+`build/p76-sample-pack/`. The versioned deliverable is
+`build/mono_V2.2.0r-p76-sample-pack.syx`.
+
+Image **523,200 bytes**, **1,088 bytes free**, MIDI build ID **47C4B622**.
+The build's existing patch-site, size and SYX round-trip checks passed.
+No test suites, emulation, sound renders or hardware tests were run, as
+requested. The ordinary p75 build was not rebuilt in this change.
 
 ## High-output generator cap (p75 — 2026-11-24)
 

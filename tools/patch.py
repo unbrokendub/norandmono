@@ -60,6 +60,52 @@ BIN = "build/np_patch.bin"
 # fills the usable ones with np_mnrand.o's sections and np.ld gets an output
 # section for each.  (base, end, option, zlib.crc32 of the stock bytes, what)
 HOLES = [
+    # The scan finds only the literal 0x0815A714 at 0x081209DC decoded as ADR.
+    (0x081209F8, 0x08120A84, "fast_replay", 0x118B904A, "stock Mod Note playback body"),
+    (0x0812C498, 0x0812C528, "sync_load", 0xE11E4905, "parameter map lookup and insert body"),
+    # Old clear loop and its three cold erase arms only reference one another.
+    (0x081241B8, 0x08124206, "sync_load", 0x3E6070B7, "superseded project map clear loop"),
+    (0x08124316, 0x08124356, "sync_load", 0x6A9BEEE0, "superseded project map erase arms"),
+    # All callers of this optional<Event> move constructor were in the old reader.
+    (0x0811F67C, 0x0811F6C4, "sync_load", 0x4516990B, "superseded journal temporary constructor"),
+    (0x08123CC4, 0x08123E60, "sync_load", 0x93B009C5, "project journal reader body"),
+    # These six patched dispatches branch around the old switch tables and
+    # their first arm, then rejoin at end. No outside reference enters them.
+    (0x0811C6E4, 0x0811C714, "xmod", 0xCEC6329E, "QuantizedLinAD waveform switch, envelope on"),
+    (0x0811C896, 0x0811C8C6, "xmod", 0x442971F3, "QuantizedLinAD waveform switch, envelope off"),
+    (0x081112FC, 0x0811132C, "xmod", 0x319B562C, "LinAD waveform switch, envelope on"),
+    (0x0811150C, 0x0811153C, "xmod", 0xA2C1AF05, "LinAD waveform switch, envelope off"),
+    (0x08110B1C, 0x08110B4C, "xmod", 0x00AE1785, "ExpAD waveform switch, envelope on"),
+    (0x08110D38, 0x08110D68, "xmod", 0x3A7BF2AD, "ExpAD waveform switch, envelope off"),
+    # Prefixes of the stock TBB arms from the same six H4 dispatches.
+    # Each starts after an unconditional exit. Stop before any incoming
+    # cold-wrap branch, literal pool, or other reference (tools/holes.py).
+    (0x0811C784, 0x0811C7B6, "xmod", 0x3FA519DA, "QuantizedLinAD square, envelope on"),
+    (0x0811C9AC, 0x0811C9DE, "xmod", 0xC6C85765, "QuantizedLinAD sine, envelope off"),
+    (0x08111374, 0x081113A6, "xmod", 0xBDF89F6F, "LinAD saw, envelope on"),
+    (0x081113B0, 0x081113E2, "xmod", 0x7A8F6FF1, "LinAD square, envelope on"),
+    (0x08110BA0, 0x08110BD2, "xmod", 0xEED0C6F6, "ExpAD saw, envelope on"),
+    (0x08110BDC, 0x08110C0E, "xmod", 0x999A6438, "ExpAD square, envelope on"),
+    (0x0811C748, 0x0811C77A, "xmod", 0x05564E7E, "QuantizedLinAD saw, envelope on"),
+    (0x0811C822, 0x0811C846, "xmod", 0xBFB8AA4E, "QuantizedLinAD sine, envelope on"),
+    (0x0811C8E4, 0x0811C948, "xmod", 0x8128061F, "QuantizedLinAD saw and square, envelope off"),
+    (0x081113FC, 0x08111420, "xmod", 0x63B5651F, "LinAD triangle, envelope on"),
+    (0x0811154A, 0x08111644, "xmod", 0x4A34B0C4, "LinAD waveform arms, envelope off"),
+    (0x08110C28, 0x08110C4C, "xmod", 0x9FA04ED5, "ExpAD triangle, envelope on"),
+    # Separate literal pools follow unconditional branches before these arms.
+    (0x0811C7E8, 0x0811C80C, "xmod", 0x91867DC2, "QuantizedLinAD triangle, envelope on"),
+    (0x08110C7C, 0x08110CA0, "xmod", 0x5AA9225A, "ExpAD sine, envelope on"),
+    (0x08110D8E, 0x08110E56, "xmod", 0x2225E258, "ExpAD waveform arms, envelope off"),
+    # Cold branch targets reached exclusively from the replaced waveform
+    # dispatches or their dead arms. Each starts after an unconditional B.
+    (0x08111786, 0x08111828, "xmod", 0xF514D5E2, "LinAD waveform wrap and S&H tails"),
+    (0x08110FC0, 0x08111062, "xmod", 0x36CE956B, "ExpAD waveform wrap and S&H tails"),
+    (0x0811CAD0, 0x0811CAF4, "xmod", 0x979A58AE, "QuantizedLinAD sine wrap tails"),
+    (0x0811CAFE, 0x0811CBA4, "xmod", 0x19721816, "QuantizedLinAD waveform wrap and S&H tails"),
+    (0x0814A738, 0x0814A7A8, "ui_chords", 0x2CCFE6B4, "UI group suppression body"),
+    # The apparent references from CC62/CC68 are second halfwords of
+    # ldr.w instructions, inside the preceding function.
+    (0x0811CC74, 0x0811CD08, "lfo", 0x50A1643F, "synced slot tick body"),
     (0x08144770, 0x08144CBC, "smart_random", 0xFA2358DD, "mod-note randomizer body (R1)"),
     (0x0811A904, 0x0811AC90, "midi_flow",    0xA3D7D33C, "MIDI out fan-out (MF1/MF2)"),
     (0x0811BD4C, 0x0811BF28, "xmod",         0x44FB6375, "LFOTimeCParam::vfn2 body"),
@@ -206,7 +252,7 @@ def write_lds(holes, placed):
         if not placed.get(base):
             continue
         sec = ".hole_%08X" % base
-        rows.append("    %s 0x%08X :\n    {\n%s\n    }\n"
+        rows.append("    %s 0x%08X :\n    {\n%s\n        . = ALIGN(2);\n    }\n"
                     "    ASSERT(SIZEOF(%s) <= %d, \"%s: the hole is %d bytes\")"
                     % (sec, base, "\n".join("        *np_mnrand.o(%s)" % n for n in placed[base]),
                        sec, end - base, what, end - base))
@@ -215,7 +261,8 @@ def write_lds(holes, placed):
     open(LDS_BUILT, "w").write(text.replace("/* @HOLES@ */", "\n\n".join(rows)))
 
 
-def assemble(follow_osc1=False, dsp_opt="O3", midi=True, ev_log=True, telemetry=False, holes=()):
+def assemble(follow_osc1=False, dsp_opt="O3", midi=True, ev_log=True, telemetry=False,
+             holes=(), sample_pack=False, fast_replay=True, sync_load=True):
     """Build the blob: np_patch.S plus np_lfo.cpp, linked at BLOB_BASE.
 
     Both sources read NP_XMOD_FOLLOW and they have to agree: the parameter
@@ -224,10 +271,13 @@ def assemble(follow_osc1=False, dsp_opt="O3", midi=True, ev_log=True, telemetry=
     """
     os.makedirs("build", exist_ok=True)
     define = ["-DNP_XMOD_FOLLOW=%d" % (1 if follow_osc1 else 0),
+              "-DNP_FAST_REPLAY=%d" % fast_replay,
+              "-DNP_SYNC_LOAD=%d" % sync_load,
               "-DNP_EV_LOG=%d" % (1 if ev_log else 0),
               "-DNP_DSP_OPT=%d" % (3 if dsp_opt == "O3" else 1),
               "-DNP_MIDI_ENABLE=%d" % (1 if midi else 0),
-              "-DNP_TELEMETRY=%d" % (1 if telemetry else 0)]
+              "-DNP_TELEMETRY=%d" % (1 if telemetry else 0),
+              "-DNP_SAMPLE_PACK=%d" % (1 if sample_pack else 0)]
     objs = []
 
     obj = "build/np_patch.o"
@@ -382,6 +432,10 @@ class Header:
          self.project_fail, self.rotate_guard, self.led_level,
          self.led_target, self.scan_press,
          self.scan_release) = struct.unpack_from("<29I", blob, 0x190)
+        self.din_stamp, self.din_clock, self.read_slice = struct.unpack_from("<3I", blob, 0x204)
+        self.mod_index_hooks = struct.unpack_from("<5I", blob, 0x210)
+        (self.note_eval_select, self.project_journal, self.map_value,
+         self.clear_project_map, self.zero_buckets) = struct.unpack_from("<5I", blob, 0x224)
 
     OFF_FLAGS = 0x05
     OFF_WDG_PR = 0x06
@@ -409,8 +463,8 @@ def build(args):
 
     blob = bytearray(assemble(follow_osc1=args.xmod_follow_osc1,
                               dsp_opt=args.dsp_opt, midi=args.midi,
-                              ev_log=args.ev_log, telemetry=args.telemetry,
-                              holes=usable_holes(args)))
+                              ev_log=args.ev_log, telemetry=args.telemetry, sample_pack=args.sample_pack,
+                              holes=usable_holes(args), fast_replay=args.fast_replay, sync_load=args.sync_load))
     hdr = Header(blob)
 
     # ---- assemble the final image ------------------------------------
@@ -706,9 +760,21 @@ def build(args):
     # stored parameter only for its handler to store the bank value and
     # re-evaluate the parameter; np_modnote_replay does those two directly.
     if args.fast_replay:
+        for (site, old), target in zip((
+                (0x0812C3C2, "0133e360"), (0x0812C562, "013be360"),
+                (0x0811E918, "013bf360"), (0x0812197A, "c4e96f55"),
+                (0x0811F762, "c5e96f22")), hdr.mod_index_hooks):
+            poke(site, bytes.fromhex(old), thumb_b_w(site, target & ~1),
+                 "MN: invalidate the Mod Note index after a map mutation")
         poke(0x081209F4, bytes.fromhex("8318 2de9"),
              thumb_b_w(0x081209F4, hdr.modnote_replay & ~1),
              "mod-note parameter replay -> direct bank writes (N2)")
+        poke(0x08116160, bytes.fromhex("0026 00f5 c047"),
+             thumb_b_w(0x08116160, hdr.note_eval_select & ~1) + bytes.fromhex("00bf"),
+             "hard note start -> select the Mod Note parameter check")
+        poke(0x08116172, bytes.fromhex("e4b2") + thumb_bl(0x08116174, 0x081156C4),
+             bytes.fromhex("5ffa 84f4 d047"),  # uxtb.w r4,r4; blx r10
+             "skip already applied, unmodulated Mod Note values")
 
     # ---- CH: an instrument switch fades the sounding one out first ----
     # A note-on that switches instrument while the amp envelope still
@@ -864,7 +930,30 @@ def build(args):
     # builds its callback from), main's project service and the save key
     # go through np_runtime.cpp / np_patch.S: playing, the replay waits for
     # the last kLead ticks of the pattern and the tracks restart at step 1.
+    if args.midi:
+        poke(0x0811A8BA, bytes.fromhex("d0f80434"), thumb_b_w(0x0811A8BA, hdr.din_stamp & ~1),
+             "DIN realtime parser: associate the received timestamp with its event")
+        poke(0x0811B2FA, thumb_bl(0x0811B2FA, 0x08118B00), thumb_bl(0x0811B2FA, hdr.din_clock & ~1),
+             "selected DIN clock: IRQ timestamp -> transport and sync phase")
     if args.sync_load:
+        # State 2 receives the frame in r0. Intermediate slices return
+        # with state 2 intact. On the final slice/error use the original
+        # result, callback, final suspend and destruction exactly once.
+        site = 0x0810C054
+        poke(site, bytes.fromhex("406904f11c03a1690268"),
+             thumb_bl(site, hdr.read_slice & ~1) + bytes.fromhex("0128 ded0") +  # cmp r0,#1; beq 0x0810C01A
+             thumb_b_n(site + 8, 0x0810C064),
+             "project read coroutine: yield between playback slices")
+        poke(0x081241B0, bytes.fromhex("d6f8 bc31 3bb3 a046"),
+             bytes.fromhex("3046") + thumb_bl(0x081241B2, hdr.clear_project_map & ~1)
+             + thumb_b_n(0x081241B6, 0x08124206), "project restore -> one ordered map clear")
+        poke(0x0812C3E6, thumb_bl(0x0812C3E6, 0x0815A2B0),
+             thumb_bl(0x0812C3E6, hdr.zero_buckets & ~1), "rehash -> clear whole bucket pointers")
+        poke(0x0812C494, bytes.fromhex("2de9f047"),
+             thumb_b_w(0x0812C494, hdr.map_value & ~1), "project map value lookup and insert")
+        poke(0x08123CC0, bytes.fromhex("90b5 91b0"),
+             thumb_b_w(0x08123CC0, hdr.project_journal & ~1),
+             "project journal -> bounded reader with direct Mod Note restore (PL)")
         poke(0x08149DC6, thumb_bl(0x08149DC6, 0x0811F8DC),
              thumb_bl(0x08149DC6, hdr.load_request & ~1),
              "project load request -> counted when playing (PL)")
@@ -1246,6 +1335,8 @@ def build(args):
 
     # ---- pack and round-trip before overwriting the deliverables -------
     suffix = "" if args.dsp_opt == "O3" else "-" + args.dsp_opt
+    if args.sample_pack:
+        suffix += "-sample-pack"
     if not args.ui_chords:
         suffix += "-no-ui-chords"
     out_bin = "build/firmware-patched%s.bin" % suffix
@@ -1287,6 +1378,8 @@ def build(args):
     print("round trip    : OK -- %s decodes back to %s" % (out_syx, out_bin))
     print()
     print("enabled fixes :")
+    if args.sample_pack:
+        print("  SP  sample pack: ranges +50% each side, pitch -24..+24 st, no loudness predictor")
     print("  A1  fault handlers -> record at 0x%08X, then reset" % hdr.diag)
     print("  A4  _sbrk returns -1 on a full heap")
     print("  B1  heap high-water mark recorded at 0x%08X" % (hdr.diag + 0x34))
@@ -1383,6 +1476,10 @@ def verify_sites(image, log, hdr):
     if any(a == 0x0811AC90 for a, _, _, _ in log):
         expect[0x0811AC90] = ("b", hdr.midi_tx & ~1)
         expect[0x0810EEA0] = ("b", hdr.midi_rx & ~1)
+        expect[0x0811A8BA] = ("b", hdr.din_stamp & ~1)
+        expect[0x0811B2FA] = ("bl", hdr.din_clock & ~1)
+    if any(a == 0x0810C054 for a, _, _, _ in log):
+        expect[0x0810C054] = ("bl", hdr.read_slice & ~1)
     for addr, (mnem, want_target) in expect.items():
         off = addr - BASE
         ins = next(md.disasm(bytes(image[off:off + 4]), addr, 1), None)
@@ -1614,6 +1711,9 @@ def main():
                    help="poly aftertouch takes the key number as its pressure (stock)")
     b.add_argument("--no-smart-random", dest="smart_random", action="store_false", default=True,
                    help="TEMPO+FUNC+note randomizes a mod note's knobs independently (stock)")
+    b.add_argument("--sample-pack", action="store_true",
+                   help="widen recipe ranges by 50%% per side, transpose each generated instrument "
+                        "by -24..+24 semitones and skip loudness prediction (separate output files)")
     b.add_argument("--no-black-keys", dest="black_keys", action="store_false", default=True,
                    help="black keys do nothing in mod-note mode (stock)")
     b.add_argument("--no-kit", dest="kit", action="store_false", default=True,

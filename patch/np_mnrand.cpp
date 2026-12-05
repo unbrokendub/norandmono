@@ -23,8 +23,16 @@
  */
 #include <stdint.h>
 #include "np_diag.h"
+#include "np_sync.h"
 
 extern "C" unsigned np_ui_pressed(void *ui, unsigned key);
+
+#ifndef NP_SAMPLE_PACK
+#define NP_SAMPLE_PACK 0
+#endif
+#if NP_SAMPLE_PACK
+extern "C" const float np_ratio_offset[128];
+#endif
 
 namespace {
 using Byte = uint8_t;
@@ -187,28 +195,17 @@ constexpr unsigned audio_st(int st)
  * 0..63, is (d + 1) / 4 of the played note: d 3 = 1.0, d 15 = 4.0, d 55 =
  * 14.0; bank B, 64..127, the irrational Yamaha set (docs/ratio-table.md). */
 constexpr unsigned ratio_detent(unsigned d) { return d * 512u + 256u; }
-/* Synced (type 1): twelve divisions, one per 1/12 of the knob (np_lfo.cpp
- * kDivTicks); they run from the tempo whether or not the sequencer plays,
- * and restart at the pattern's start. The recipes keep their ten logical
- * IDs and durations, without inserting dotted choices into random ranges.
- * Encode their centres on the new knob: four old centres would otherwise
- * select a different duration. The raw table avoids division at run time. */
+/* Recipe IDs stay contiguous for random draws. Encode each duration at
+ * compile time using the same clock periods as the panel and transport. */
 enum Division : unsigned { D_1D, D_1, D_2D, D_2, D_4, D_4T, D_8, D_8T, D_16, D_32 };
-constexpr uint8_t kDivKnob[] = {0u, 1u, 2u, 3u, 5u, 7u, 8u, 9u, 10u, 11u};
-constexpr unsigned div_center(unsigned i) { return (2u * i + 1u) * 65536u / 24u; }
+using np_sync::knob_center;
 constexpr uint16_t kDivRaw[] = {
-    div_center(0), div_center(1), div_center(2), div_center(3), div_center(5),
-    div_center(7), div_center(8), div_center(9), div_center(10), div_center(11),
+    knob_center<144>(), knob_center<96>(), knob_center<72>(), knob_center<48>(),
+    knob_center<24>(), knob_center<16>(), knob_center<12>(), knob_center<8>(),
+    knob_center<6>(), knob_center<3>(),
 };
+static_assert(sizeof(kDivRaw) / sizeof(kDivRaw[0]) == D_32 + 1u);
 constexpr unsigned division(unsigned d) { return kDivRaw[d]; }
-constexpr bool divisions_land()
-{
-    for (unsigned d = D_1D; d <= D_32; ++d)
-        if (division(d) * 12u / 65536u != kDivKnob[d])
-            return false;
-    return true;
-}
-static_assert(divisions_land(), "a generator division moved on the knob");
 
 /* VCO WAVE fades sine -> triangle -> square -> saw over the knob. */
 constexpr unsigned kSine = 0x0000, kTri = 0x5555, kSquare = 0xAAAA, kSaw = 0xFFFF;
@@ -239,7 +236,13 @@ struct Gen {
             a = b;
             b = t;
         }
+#if NP_SAMPLE_PACK
+        /* p76 sampling variant: half the original range beyond each end.
+         * Fixed values and discrete choices are not widened. */
+        const unsigned w = (b - a) / 2u;
+#else
         const unsigned w = (b - a) * 3u / 10u;
+#endif
         return exact(a > w ? a - w : 0u, b + w < 0xFFFFu ? b + w : 0xFFFFu);
     }
     int irange(int a, int b) { return a + int(below(unsigned(b - a + 1))); }
@@ -2548,6 +2551,7 @@ const Style *stored_style()
  * Only newly generated VOLUME base/depths change; saved notes stay intact. */
 bool sounds(const Patch &p, unsigned vol);
 
+#if !NP_SAMPLE_PACK
 float loudness(const Patch &p, unsigned what)
 {
     const auto &v = p.v;
@@ -2584,9 +2588,52 @@ float exp2_down(float x)
     b.u = uint32_t(i + 127) << 23;
     return b.f * (1.f + f * (0.6931472f + f * (0.2402265f + f * 0.0555041f)));
 }
+#endif
 
 void leveled(Patch &p, unsigned what)
 {
+#if NP_SAMPLE_PACK
+    (void)what;
+    /* p76: no loudness matching. Keep the recipe's Volume and its depth
+     * relationship; use the last generation step for a persistent pitch
+     * offset instead. All generator entry points, including kits, end here.
+     * Draw once per sound, not on every note-on. Chromatic, independently
+     * of the selected scale. The bass C1 floor does not constrain this. */
+    int st = p.g->irange(-24, 24);
+    static const uint8_t kMoved[] = {VCO1_TUNE, VCO2_TUNE, CUTOFF};
+    /* Keep a common whole-semitone shift even at a raw parameter limit;
+     * independently clipping the oscillators would change their interval. */
+    for (unsigned slot : kMoved) {
+        const int raw = p.v[slot][BASE];
+        const int lo = -(raw / 256), hi = (0xFFFF - raw) / 256;
+        st = st < lo ? lo : st > hi ? hi : st;
+    }
+    for (unsigned slot : kMoved)
+        p.v[slot][BASE] = uint16_t(int(p.v[slot][BASE]) + st * 256);
+#if !NP_XMOD_FOLLOW
+    /* Plain audio-rate modulators follow VCO1 automatically. Note-based
+     * ratio modulators do not: move each to the nearest available ratio
+     * in log-frequency space. Search BOTH banks (the seam is not sorted).
+     * This is approximate and saturates at the table's limits, but avoids
+     * leaving every FM modulator at the old register. No DSP changes. */
+    for (auto &v : p.v) {
+        if (v[XMOD_TYPE] != T_RATIO || !st)
+            continue;
+        unsigned best = v[XMOD_RATE] >> 9;
+        const float target = np_ratio_offset[best] + float(st) * (1.f / 127);
+        float error = 100.f;
+        for (unsigned i = 0; i < 128u; ++i) {
+            float d = np_ratio_offset[i] - target;
+            d = d < 0.f ? -d : d;
+            if (d < error) {
+                error = d;
+                best = i;
+            }
+        }
+        v[XMOD_RATE] = uint16_t(ratio_detent(best));
+    }
+#endif
+#else
     auto &v = p.v;
     float db = -16.f - loudness(p, what);
     /* Bound exp2's exponent and the smallest generated gain. */
@@ -2611,6 +2658,7 @@ void leveled(Patch &p, unsigned what)
     vv[BASE] = uint16_t(clamp16(int(vol * 65535.f + 0.5f)));
     for (unsigned l = XMOD_AMT; l <= XENV_AMT; l += XENV_AMT - XMOD_AMT)
         vv[l] = uint16_t(clamp16(0x8000 + int(float(int(vv[l]) - 0x8000) * c)));
+#endif
 }
 
 /* by weight among the instruments in `groups` (0: all of them); p55: the

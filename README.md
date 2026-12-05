@@ -52,10 +52,14 @@ flashing the official update the same way.
   S&H modulator draws a new value every sample, which is true white noise.
 - **Analog-style envelopes.** The main ADSR and all X-Envelopes use one RC
   model: convex attack, exponential decay and release. Timing is unchanged.
-- **Instant mod-note switching.** Switching to another mod note no longer
+- **Mod-note switching.** Switching to another mod note no longer
   glides every parameter over ~4 ms, so a hat after a closed-filter kick
   starts crisp. When a note changes instrument, the sounding one fades out
-  in 1 ms and the new one starts from silence.
+  in 1 ms and the new one starts from silence. Each note looks up its
+  own saved parameters. From p80, the attack also skips recalculating
+  values already applied by a primary Mod Note when their modulation and
+  lock offsets are zero and morph is at zero. In the loaded 180 BPM
+  dense-kit emulator run, the latest attack fell from 4.50 to 4.00 ms.
 - **Synced LFOs.**
   - They follow tempo changes continuously.
   - A synced S&H steps on every division.
@@ -113,6 +117,16 @@ rumble, FX and more.
 
 The instrument list is in [docs/instruments.md](docs/instruments.md).
 
+**Optional sample-pack build (p76).** For recording a personal sample
+library, `build/venv/bin/python tools/patch.py build --sample-pack` expands
+continuous recipe ranges by half their original width at each end and
+gives each new sound a chromatic -24..+24-semitone shift, within parameter
+limits. It skips loudness prediction and retains the recipe's Volume.
+It writes `build/mono_V2.2.0r-patched-sample-pack.syx`; ordinary builds keep
+the p75 policy. Existing sounds are unchanged until regenerated. See the
+[sampling variant notes](docs/patches.md#sp-sampling-variant-p76--2026-12-02)
+for pitch and FM limitations. No tests were run for this variant.
+
 ### Scales
 
 - **A 64-scale library.** In the scale setting, hold PAGE A–D and press SEQ
@@ -128,7 +142,10 @@ The instrument list is in [docs/instruments.md](docs/instruments.md).
 
 - **Project load in time.** Loading a project while the sequencer runs
   waits for the current pattern to end, then starts the new project from
-  step 1, like a pattern change.
+  step 1, like a pattern change. During playback p81 reads the slot in
+  1 KiB slices and indexes the saved sequence events between clock ticks.
+  If the slot becomes ready too late in the last step, the current pattern
+  plays another pass. See [project switching measurements](docs/patches.md#large-project-switching-p81).
 - **Dimmer "dim" SEQ LED state,** so dim and bright steps are easy to tell
   apart.
 - **Levelled LEDs for a dark room.** Every lit LED is at the lowest
@@ -188,6 +205,11 @@ The panel went dark or stopped responding while audio kept playing:
   at 0.
 
 ### MIDI
+
+- In DIN slave mode, the USART interrupt timestamps each clock. The
+  transport estimates fractional BPM from four incoming intervals and
+  aligns the sequencer timer and synced LFO phase to the received pulse.
+  A selected project's 512 KiB read yields between 1 KiB chunks.
 
 - DIN out was throttled to 1 000 bytes/s. It now runs at wire speed.
 - Bytes with framing or noise errors on DIN in were parsed as valid MIDI.

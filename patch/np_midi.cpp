@@ -38,6 +38,7 @@ constexpr unsigned kTail = 0x0C1Cu;
 constexpr uint32_t kMask = 0x1FFu;
 
 constexpr uintptr_t kDiag = 0x2000E400u;
+constexpr unsigned D_DWT_READY = 0x48u;
 constexpr unsigned D_MIDIERR = 0x3Cu;
 constexpr unsigned D_MIDI_Q_HIGH = 0x58u;
 constexpr unsigned D_MIDI_Q_FULL = 0x5Cu;
@@ -112,7 +113,7 @@ void tx_one(void *port)
  * as a cross-project paste writing flash), but then it loses everything.
  * Here the producer owns only the head: a byte that does not fit is the
  * one dropped, and counted. */
-void din_rx_put(void *port, uint32_t byte)
+void din_rx_put(void *port, uint32_t byte, uint32_t arrival)
 {
     uint32_t head = u32(port, kRxHead) & kMask;
     uint32_t next = (head + 1u) & kMask;
@@ -120,6 +121,8 @@ void din_rx_put(void *port, uint32_t byte)
         diag(D_MIDI_RX_DROP) += 1u;
         return;
     }
+    if (byte == 0xF8u)
+        diag(D_DIN_RAW + head * 4u) = arrival;
     reinterpret_cast<uint8_t *>(port)[kRxRing + head] = static_cast<uint8_t>(byte);
     barrier();
     u32(port, kRxHead) = next;
@@ -277,6 +280,7 @@ extern "C" void np_midi_tx(void *port)
  * use it.  It is now the complete USART1 interrupt handler. */
 extern "C" void np_midi_rx()
 {
+    const uint32_t arrival = *reinterpret_cast<volatile uint32_t *>(0xE0001004u);
     uint32_t status = reg(kIsr);
 
     if ((status & (kRxne | kFe | kNe | kOre)) != 0u) {
@@ -296,7 +300,7 @@ extern "C" void np_midi_rx()
                    | ((errors + 0x10000u) & 0xFFFF0000u);
 
         if (have_byte)
-            din_rx_put(reinterpret_cast<MidiObjFn>(kMidiObject)(), byte);
+            din_rx_put(reinterpret_cast<MidiObjFn>(kMidiObject)(), byte, arrival);
     }
 
     /* A single write per IRQ is intentional, and it is load-bearing twice
@@ -326,4 +330,106 @@ extern "C" void np_midi_rx()
         note_depth(port);
         tx_one(port);
     }
+}
+
+/* Only the DIN arm of the stock source selector calls this. The main-loop
+ * dispatcher has already consumed exactly one event, so tail-1 identifies
+ * its timestamp even when both input queues have wrapped. */
+extern "C" void np_din_clock(uint8_t *t, void *m)
+{
+    struct Clock {
+        uint32_t stamps[4];
+        uint32_t next, count, last_ms;
+    };
+    auto &c = *reinterpret_cast<Clock *>(kDiag + D_DIN_CLOCK);
+    using StockF8 = void (*)(void *);
+    const auto stock_f8 = reinterpret_cast<StockF8>(0x08118B01u);
+    if (t[0x74] != 2u || !diag(D_DWT_READY)) {
+        c.count = 0;
+        stock_f8(t);
+        return;
+    }
+    const uint32_t stamp = diag(D_DIN_EVENTS + 4u * ((u32(m, 0x400) - 1u) & 255u));
+    const uint32_t ms = *reinterpret_cast<volatile uint32_t *>(kTick);
+    const uint32_t last = c.stamps[(c.next - 1u) & 3u];
+    constexpr uint32_t core = 400000000u;
+    if (t[0x6D] || ms - c.last_ms > 1000u || stamp - last > core)
+        c.count = 0;
+    c.last_ms = ms;
+    const unsigned n = c.count;
+    const uint32_t span = stamp - c.stamps[(c.next - n) & 3u];
+    c.stamps[c.next++ & 3u] = stamp;
+    if (n < 4u)
+        ++c.count;
+
+    if (t[0x6D]) {
+        stock_f8(t);  // stock start callbacks
+        // This first F8 is beat zero. The next one must advance by 1/24.
+    }
+    t[0x887] = 0;
+    constexpr double ticks = 128.0 / 3.0;
+    auto *rates = reinterpret_cast<float *>(t);
+    const unsigned timer_hz = reinterpret_cast<unsigned (*)()>(0x08104F01u)();
+    float rate = rates[0];
+    if (n && span) {
+        rate = static_cast<float>(n) * static_cast<float>(core * ticks) /
+               static_cast<float>(span);
+        // Same maximum tick rate as the stock minimum reload.
+        const float max_rate = static_cast<float>(timer_hz) / 520.f;
+        if (rate > max_rate)
+            rate = max_rate;
+        auto *history = reinterpret_cast<float *>(t + 0x484);
+        history[t[0x884]++] = static_cast<float>(stamp - last) *
+                              (static_cast<float>(timer_hz) / core);
+    }
+    if (!(rate > 0.f))
+        return;
+    rates[0] = rates[1] = rate;
+    const auto short_rate = static_cast<uint16_t>(rate > 65535.f ? 65535.f : rate);
+    *reinterpret_cast<uint16_t *>(t + 0x6A) = short_rate;
+    // The USB and CV estimators resume from this shared window on a source switch.
+    auto &index = *reinterpret_cast<uint16_t *>(t + 0x68);
+    reinterpret_cast<uint16_t *>(t + 0x48)[index++ & 15u] = short_rate;
+    rates[0x8C0 / 4] = rate / 512.f;
+    float swing = rates[0x8C0 / 4] * rates[0x8D8 / 4];
+    rates[0x8CC / 4] = swing > 0.5f ? 0.5f : swing < -0.5f ? -0.5f : swing;
+    using Singleton = void *(*)();
+    using Walk = void (*)(void *);
+    void *project = reinterpret_cast<Singleton>(0x0811621Du)();
+    reinterpret_cast<Walk>(0x08116C9Du)(project);
+
+    const double beat = *reinterpret_cast<double *>(t + 0x18);
+    const uint32_t reload = static_cast<uint32_t>(static_cast<float>(timer_hz) / rate);
+    const float ticks_per_cycle = rate / core;
+    volatile uint32_t *tim = reinterpret_cast<volatile uint32_t *>(0x40000C00u);
+    const uint32_t now = *reinterpret_cast<volatile uint32_t *>(0xE0001004u);
+    const uint32_t age = now - stamp;
+    // A disconnected clock can leave old events queued. Extrapolate at
+    // most to the next pulse for the tick target; later F8s catch up in order.
+    float elapsed = age < core ? static_cast<float>(age) * ticks_per_cycle : 0.f;
+    const double predicted = beat + (elapsed > ticks ? ticks : elapsed);
+    const uint32_t whole = static_cast<uint32_t>(predicted);
+    const uint32_t count = static_cast<uint32_t>((predicted - whole) * reload);
+    uint32_t mask;
+    __asm volatile("mrs %0, primask\n\tcpsid i" : "=r"(mask) :: "memory");
+    const uint32_t target = whole + 1u;
+    const uint32_t old = u32(t, 0x10);
+    if (static_cast<int32_t>(target - old) >= 0) {
+        u32(t, 0x10) = target;
+        t[0x88C] = 1;
+        u32(t, 0x70) = 0;
+    } else {
+        u32(t, 0x70) = old - target;
+    }
+    u32(t, 0x78) = reload;
+    u32(t, 0x7C) = 0;
+    tim[0x2C / 4] = reload;
+    tim[0x24 / 4] = count;
+    __asm volatile("msr primask, %0" :: "r"(mask) : "memory");
+
+    auto &lag = *reinterpret_cast<volatile float *>(kDiag + D_DIN_LAG);
+    lag = elapsed * static_cast<float>(1.0 / ticks);
+    reinterpret_cast<void (*)(void *, uint32_t)>(0x08116CD5u)(project, static_cast<uint32_t>(beat));
+    lag = 0.f;
+    *reinterpret_cast<double *>(t + 0x18) = beat + ticks;
 }

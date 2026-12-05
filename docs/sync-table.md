@@ -1,13 +1,13 @@
 # Synced LFO — the twelve divisions
 
 Eleven come from the stock table at `0x0815F320`, including the restored
-`1/4.`; `1/8.` is not in the stock table and is added. All twelve are in
-`kDivTicks` in `patch/np_lfo.cpp`.
+`1/4.`; `1/8.` is not in the stock table and is added. Their periods are stored in MIDI clocks in
+[`patch/np_sync.h`](../patch/np_sync.h).
 
 The knob picks the index as `floor(value x 12)`, clamped to 11 at the top,
 so each division owns 8.33 % of the travel. One LFO cycle is one note value. Rate
-is `transport_tick_rate / division`; a quarter note is 1024 engine ticks, so
-at 120 BPM the tick rate is 2048.
+is the tempo in MIDI clocks per second divided by the selected period. At
+120 BPM there are 48 clocks per second. The phase gate uses the same period.
 
 | # | knob | division | ticks | Hz @120 | cycle @120 | F8 pulses |
 |---|------|----------|-------|---------|------------|-----------|

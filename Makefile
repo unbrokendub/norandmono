@@ -59,7 +59,7 @@ patch: build/mono_V2.2.0r-patched.syx
 patch-dsp-ab: patch
 	python3 tools/patch.py build --dsp-opt Os
 
-build/mono_V2.2.0r-patched.syx: build/firmware.bin patch/np_patch.S patch/np_xenv.S patch/np_lfo.cpp patch/np_midi.cpp patch/np_runtime.cpp patch/np_diag.h patch/np_ui.cpp patch/np_random.cpp patch/np_mnrand.cpp patch/np.ld tools/patch.py
+build/mono_V2.2.0r-patched.syx: build/firmware.bin patch/np_patch.S patch/np_xenv.S patch/np_lfo.cpp patch/np_midi.cpp patch/np_runtime.cpp patch/np_diag.h patch/np_sync.h patch/np_ui.cpp patch/np_random.cpp patch/np_mnrand.cpp patch/np.ld tools/patch.py
 	python3 tools/patch.py build
 
 ## run the injected code under emulation (needs unicorn in build/venv)
@@ -80,12 +80,16 @@ test-patch: build/venv/bin/python build/mono_V2.2.0r-patched.syx
 	build/venv/bin/python tests/test_qspi_defer.py
 	build/venv/bin/python tests/test_key_bounce.py
 	build/venv/bin/python tests/test_midi_flow.py
+	build/venv/bin/python tests/test_din_slave.py
 	build/venv/bin/python tests/test_modnote_switch.py
+	build/venv/bin/python tests/test_modnote_index.py
+	build/venv/bin/python tests/test_modnote_refresh.py
 	build/venv/bin/python tests/test_modnote_random.py
 	build/venv/bin/python tests/test_bench_levels.py --firmware --fast-firmware
 	build/venv/bin/python tests/test_patch_random.py
 	build/venv/bin/python tests/test_kits.py
 	build/venv/bin/python tests/test_sync_load.py
+	build/venv/bin/python tests/test_large_project_load.py
 	build/venv/bin/python tests/test_scale_library.py
 	build/venv/bin/python tests/test_project_journal.py
 	build/venv/bin/python tests/test_rotate_guard.py

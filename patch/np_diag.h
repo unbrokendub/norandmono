@@ -1,9 +1,21 @@
 /* P6 diagnostic extension. All mutable storage is owned DTCM, never .bss. */
-/* 0x1C00 since the X-Env event log (2026-10-02): 0x2000E400..0x2000FFFF.
+/* Original 0x1C00 since the X-Env event log (2026-10-02): 0x2000E400..0x2000FFFF.
  * The stack starts at 0x20020000 and was measured on sysemu to reach down
  * to 0x2001FC78; nothing in the stock image lives between .bss end
  * (0x2000E2DC) and the stack. */
-#define NP_DIAG_SIZE 0x1C00
+/* DIN timestamps follow the two existing FIFO indices (512 bytes, then
+ * 256 parsed events). Entries are published only after their timestamp.
+ * End 0x20010C40; the stack starts at 0x20020000. */
+#define D_DIN_CLOCK    0x1C00
+#define D_DIN_LAG      0x1C20  /* elapsed MIDI clocks during the sync-slot walk */
+#define D_DIN_RAW      0x1C40
+#define D_DIN_EVENTS   0x2440
+/* MN index in DTCM. A cursor, 40 lengths, and 40 x 171 halfword D2
+ * record offsets. End 0x200141DC, leaving over 47 KiB below stack top. */
+#define D_MN_INDEX     0x2840
+#define D_LOAD_NODES   (D_MN_INDEX + 4 + 40 + 40 * 171 * 2)
+#define D_LOAD_SCAN    (D_LOAD_NODES + 4 + 960 * 2)
+#define NP_DIAG_SIZE   (D_LOAD_SCAN + 8 + 64 * 2 * 12)
 /* X-Env event log.  np_ev_put (np_patch.S) appends {uwTick ms, transport
  * tick position, type << 24 | bit mask}; one note triggers a dozen X-Envs
  * in a row, so an entry with the same type and millisecond that has not
@@ -75,7 +87,7 @@
 #define D_MNRAND_PKIND   0x1BF0
 #define D_MNRAND_PATCHES 0x1BF4
 /* PL (p47): a project load while playing waits for the pattern's end.
- * Bytes: [0] loads requested while playing, [1] their reads completed,
+ * Bytes: [0] issued or pending panel reads, [1] their reads completed,
  * [2] requests the replay has caught up with.  [0] != [2]: one is
  * pending; [1] == [0]: its read is in. */
 #define D_PLOAD          0x1BF8

@@ -109,10 +109,10 @@ TEST_PITCH = pitch_for_midi(TEST_MIDI)
 SLOT_COUNT = 19
 SLOT_STRIDE = 36
 OWNER_STRIDE = 0x200
-FAKE_TRANSPORT = 0x20010000          # +4 = tick rate
-FAKE_SUB = 0x20010100                # +20 = retrigger vfn
-CALL_LOG = 0x20010400                # setRate call recorder, 0x400 bytes
-FAKE_SLOT = 0x20010800               # +8 = owner
+FAKE_TRANSPORT = 0x30030000          # +4 = tick rate
+FAKE_SUB = 0x30030100                # +20 = retrigger vfn
+CALL_LOG = 0x30030400                # setRate call recorder, 0x400 bytes
+FAKE_SLOT = 0x30030800               # +8 = owner
 FAKE_OWNER = 0x20011000
 FAKE_PARAM = 0x20013800              # a CParam: +8 owner, +0xC value
 # The real address, not a convenient one: the C++ handlers call the project
@@ -918,9 +918,7 @@ def test_xmod_type(m):
     rig = XModRig(m, rate=0.75, slot_id=8, pitch=0.0)
     close("type 0 = slow LFO table at 0.75", rig.rate_for(0),
           table_at(m, SLOW_TABLE, 0.75), 1e-6)
-    # knob 0.75 -> index int(0.75*11) = 8 -> kDivTicks[8] = 1024/3, which is
-    # stock table entry 9.  This is the check that keeps the parameter handler and the clock
-    # tick agreeing about what a knob position selects.
+    # Knob 0.75 selects 1/8T, stock table entry 9.
     close("type 1 = 192 Hz / division[9] (1/8T)", rig.rate_for(1),
           192.0 / rig.division(9), 1e-6)
     close("type 2 = frequency table at 0.25", rig.rate_for(2),
@@ -1943,6 +1941,17 @@ def test_xmod_data(m):
 def test_lfo_tick(m):
     print("np_mod_tick -- rate follows transport; phase follows division")
 
+    from fractions import Fraction
+
+    # Written in whole notes, independently of the firmware clock table.
+    divisions = {"1/1.": Fraction(3, 2), "1/1": 1, "1/2.": Fraction(3, 4),
+                 "1/2": Fraction(1, 2), "1/4.": Fraction(3, 8), "1/4": Fraction(1, 4),
+                 "1/8.": Fraction(3, 16), "1/4T": Fraction(1, 6), "1/8": Fraction(1, 8),
+                 "1/8T": Fraction(1, 12), "1/16": Fraction(1, 16), "1/32": Fraction(1, 32)}
+    def center(name):
+        return (list(divisions).index(name) + 0.5) / len(divisions)
+
+    ADV = Fraction(1024, 24)
     rig = LfoRig(m, synced=(0,), value=0.0, tick_rate=192.0)
     m.call(m.mod_tick, r0=rig.slot(0), r1=0)
     check("phase hook does not duplicate stock setRate", len(rig.calls), 0)
@@ -1960,12 +1969,12 @@ def test_lfo_tick(m):
     check("non-boundary flag 0x074", m.u32(rig.owner(0) + 0x074) & 0xFF, 0)
 
     print("np_mod_tick -- integer boundary tolerates F8 floating-point roundoff")
-    rig = LfoRig(m, synced=(0,), value=4.5 / 11.0, tick_rate=192.0)
+    rig = LfoRig(m, synced=(0,), value=center("1/4"), tick_rate=192.0)
     m.call(m.mod_tick, r0=rig.slot(0), r1=1023)
     check("1023 represents the 1024-tick boundary", rig.phases(0), [-0.5] * 6)
 
     print("np_mod_tick -- triplet boundaries do not drift after the first hit")
-    rig = LfoRig(m, synced=(0,), value=6.5 / 11.0, tick_rate=192.0)
+    rig = LfoRig(m, synced=(0,), value=center("1/4T"), tick_rate=192.0)
     for pos in (682, 1365, 2048, 2730):
         # Give every call a fresh sentinel; all are exact multiples of 2048/3
         # before the MIDI handler truncates its double transport position.
@@ -1975,55 +1984,18 @@ def test_lfo_tick(m):
         m.call(m.mod_tick, r0=rig.slot(0), r1=pos)
         check("triplet boundary %d" % pos, rig.phases(0), [-0.5] * 6)
 
-    print("np_mod_tick -- the dropped divisions are unreachable")
-    # 2/1, 1/4 dotted, the 1/16 quintuplet, the 1/32 triplet and 1/64 were
-    # removed from the selection.  Sweep the whole knob and confirm the
-    # firmware never lands on one of their tick values.
-    # np_mod_tick no longer calls setRate, so the selected division has to be
-    # read back from behaviour: the smallest pulse count that retriggers is
-    # the period.
-    from fractions import Fraction as _F
-    ADV0 = _F(128, 3)
-    dropped_periods = {192, 36, 24 * 5, 2, 3}   # 2/1, 1/4., 1/16Q, 1/32T, 1/64
-    kept_periods = {144, 96, 72, 48, 24, 18, 16, 12, 8, 6, 3}
-
-    def period_at(value):
-        rig = LfoRig(m, synced=(0,), value=value, tick_rate=192.0)
-        for k in range(1, 200):
-            for off in PHASES:
-                m.w32(rig.owner(0) + off,
-                      struct.unpack("<I", struct.pack("<f", 0.25))[0])
-            m.call(m.mod_tick, r0=rig.slot(0), r1=int(k * ADV0))
-            if rig.phases(0) == [-0.5] * 6:
-                return k
-        return None
-
-    seen_periods = {period_at(step / 39.0) for step in range(40)}
-    check("the knob reaches exactly eleven divisions", len(seen_periods), 11)
-    check("and they are the ten kept plus 1/8 dotted", seen_periods, kept_periods)
-    check("2/1 (192 pulses) is gone", 192 in seen_periods, False)
-    check("1/4 dotted (36) is gone", 36 in seen_periods, False)
-    check("1/32 triplet (2) is gone", 2 in seen_periods, False)
-
-    print("np_mod_tick -- every division fires on its exact pulse set")
-    # The F8 handler keeps a double at transport+0x18, passes its floor as
-    # `pos`, then adds 128/3 (the literal at 0x08118D68).  So one quarter is
-    # 1024 engine ticks and a division's period in MIDI pulses is
-    # division / (128/3).  All eleven selected divisions come out whole, which
-    # is why the fractional realignment case no longer exists.
-    from fractions import Fraction
-
-    ADV = Fraction(128, 3)
-    periods = (144, 96, 72, 48, 24, 18, 16, 12, 8, 6, 3)
-    names = ("1/1.", "1/1", "1/2.", "1/2", "1/4", "1/8.", "1/4T", "1/8",
-             "1/8T", "1/16", "1/32")
+    print("np_mod_tick -- rate and phase of all twelve divisions")
     SENTINEL = 0.25
-
-    for idx, period in enumerate(periods):
-        pulses = min(2 * period + 1, 400)
-        want = [k for k in range(pulses) if k % period == 0]
-        rig = LfoRig(m, synced=(0,), value=(idx + 0.5) / 11.0,
-                     tick_rate=192.0)
+    for name, duration in divisions.items():
+        period = duration * 96   # 24 clocks per quarter
+        assert int(period) == period
+        period = int(period)
+        rate_rig = XModRig(m, rate=center(name), slot_id=8, tick_rate=2048.0)
+        close("rate at 120 BPM for " + name, rate_rig.rate_for(1),
+              0.5 / duration, 1e-6)
+        pulses = 2 * period + 1
+        want = list(range(0, pulses, period))
+        rig = LfoRig(m, synced=(0,), value=center(name), tick_rate=192.0)
         got = []
         for k in range(pulses):
             rig.clear_calls()
@@ -2033,7 +2005,7 @@ def test_lfo_tick(m):
             m.call(m.mod_tick, r0=rig.slot(0), r1=int(k * ADV))
             if rig.phases(0) == [-0.5] * 6:
                 got.append(k)
-        check("division %d (%-4s) every %3d pulses" % (idx, names[idx], period),
+        check("division %-4s every %3d pulses" % (name, period),
               got, want)
 
     print()
@@ -2042,7 +2014,7 @@ def test_lfo_tick(m):
     # the phase to -0.5 on the boundary takes that wrap away: when the rate
     # is one cycle per division, reset and wrap fall together, the reset
     # wins, and the held value never changes again.
-    rig = LfoRig(m, synced=(0,), value=(9 + 0.5) / 11.0, tick_rate=192.0)
+    rig = LfoRig(m, synced=(0,), value=center("1/16"), tick_rate=192.0)
     # after the rig: building one resets the machine and reloads the image,
     # which would put the stock generator back
     m.uc.mem_write(ORIG_RNG, assemble_thumb(RNG_STUB % (RNG_CELL, RNG_CELL)))
@@ -2066,7 +2038,7 @@ def test_lfo_tick(m):
           as_float(m.u32(owner + 0x28 + 0xE0)), before)
 
     # any other waveform must not be touched
-    rig = LfoRig(m, synced=(0,), value=(9 + 0.5) / 11.0, tick_rate=192.0)
+    rig = LfoRig(m, synced=(0,), value=center("1/16"), tick_rate=192.0)
     owner = rig.owner(0)
     m.uc.mem_write(owner + 0x28 + 0xE5, bytes([2]))      # square
     m.w32(owner + 0x28 + 0xE0, 0x3F000000)
@@ -2077,9 +2049,9 @@ def test_lfo_tick(m):
     print()
     print("np_mod_tick -- the CParam ramp retains stock per-call timing")
     # MIDI clock is 24 PPQN.  Moving this generic CParam interpolation to an
-    # LFO boundary makes its response division-dependent; at 2/1 even one
-    # queued step can wait eight quarter notes.
-    rig = LfoRig(m, synced=(0,), value=(9 + 0.5) / 11.0, tick_rate=192.0)
+    # LFO boundary makes its response division-dependent; at 1/1 dotted one
+    # queued step could wait six quarter notes.
+    rig = LfoRig(m, synced=(0,), value=center("1/16"), tick_rate=192.0)
     m.w32(rig.owner(0) + 0x190,
           struct.unpack("<I", struct.pack("<f", 0.001))[0])
     m.w32(rig.owner(0) + 0x194, 8)
@@ -2094,11 +2066,11 @@ def test_lfo_tick(m):
     print("np_mod_tick -- G2: value 1.0 must not read past the table")
     rig = LfoRig(m, synced=(0,), value=1.0, tick_rate=192.0)
     check("table[15] is out of range garbage", rig.division(15) > 1e30, True)
-    # Pulse 3 is the next common boundary of clamped index 14 (period 3/2).
+    # Pulse 3 is the next boundary of the fastest division (1/32).
     # Use a non-zero boundary so this checks the selected table entry rather
     # than the universal transport-origin reset.
     m.call(m.mod_tick, r0=rig.slot(0), r1=128)
-    check("index clamped to 14 (common boundary pulse 3)",
+    check("top of the knob selects 1/32 (pulse 3)",
           rig.phases(0), [-0.5] * 6)
 
     print("np_mod_tick -- untouched when the slot is not synced")
@@ -2163,7 +2135,7 @@ def test_midi_clock_lfo_path(m):
     check("first F8 did not retrigger the slow division",
           rig.phases(0), before)
 
-    # knob 0.0 selects the slowest of the ten, 1/1. -- 144 pulses, and
+    # knob 0.0 selects the slowest division, 1/1. -- 144 pulses, and
     # 144 * 128/3 = 6144 ticks
     m.uc.mem_write(MIDI_TRANSPORT + 0x887, b"\x01")
     m.w32(MIDI_TRANSPORT + 0x70, 6144)
@@ -2180,7 +2152,7 @@ def test_stock_lfo_refresh_path(m):
     m.call(ORIG_RATE_WALK, r0=FAKE_PROJECT)
     check("all 19 LFOSpeed parameters dispatched", len(rig.calls), SLOT_COUNT)
     calls = {target: rate for target, rate in rig.calls}
-    # knob 0.0 now selects the slowest of the ten, 1/1. = 6144 ticks
+    # knob 0.0 now selects the slowest division, 1/1. = 6144 ticks
     check("synced rate = transport / division",
           round(calls[rig.owner(0) + 0x28], 9),
           round(192.0 / 6144.0, 9))
