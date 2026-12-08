@@ -37,8 +37,8 @@ flashing the official update the same way.
 - **A fourth X-Mod type: RATIO.** TYPE now cycles free LFO → synced LFO →
   audio rate → **ratio**. In ratio mode the RATE knob picks a frequency
   ratio to the played note, so an FM timbre stays the same on every note.
-  There are 128 detents:
-  - the left half is harmonic, 0.25–16 in quarter steps;
+  RATE selects 129 ratios.
+  - the left stop is 1/8, followed by 0.25–16 in quarter steps;
   - the right half is the irrational Yamaha-style set, 0.71–17, for bells
     and metal.
 
@@ -117,15 +117,15 @@ rumble, FX and more.
 
 The instrument list is in [docs/instruments.md](docs/instruments.md).
 
-**Optional sample-pack build (p76).** For recording a personal sample
+**Optional Sample Pack build (p87).** For recording a personal sample
 library, `build/venv/bin/python tools/patch.py build --sample-pack` expands
 continuous recipe ranges by half their original width at each end and
 gives each new sound a chromatic -24..+24-semitone shift, within parameter
-limits. It skips loudness prediction and retains the recipe's Volume.
-It writes `build/mono_V2.2.0r-patched-sample-pack.syx`; ordinary builds keep
-the p75 policy. Existing sounds are unchanged until regenerated. See the
-[sampling variant notes](docs/patches.md#sp-sampling-variant-p76--2026-12-02)
-for pitch and FM limitations. No tests were run for this variant.
+limits. After that shift, it applies Standard's loudness correction to
+all 54 recipes. Predicted loud sounds get less output gain. Quieter
+sounds can use up to 95% Volume, subject to modulation headroom.
+It writes `build/mono_V2.2.0r-patched-sample-pack.syx`. The correction
+applies when generating a sound. See the [sampling variant notes](docs/patches.md#sample-pack-loudness-p87).
 
 ### Scales
 
@@ -148,10 +148,11 @@ for pitch and FM limitations. No tests were run for this variant.
   plays another pass. See [project switching measurements](docs/patches.md#large-project-switching-p81).
 - **Dimmer "dim" SEQ LED state,** so dim and bright steps are easy to tell
   apart.
-- **Levelled LEDs for a dark room.** Every lit LED is at the lowest
-  brightness step. Only the playing step and PAGE A's tempo blink are
-  brighter; TYPE and WAVE keep small steps, so the type and the wave still
-  show. In the settings screens (FUNC+PATTERN length, scale and the rest)
+- **Levelled LEDs for a dark room.** Ordinary lit steps use brightness 1.
+  Hold TYPE+WAVE to edit unlinked X-Env triggers. At minimum brightness a
+  trigger shows at 3, a note alone at 1 and an empty step stays dark.
+  The playhead and PAGE A's tempo blink rise above the normal levels.
+  TYPE and WAVE retain distinct levels. In the settings screens (FUNC+PATTERN length, scale and the rest)
   the selected SEQ and PAGE keys light six times the dim level, so the
   choice stays visible. TEMPO+FOLLOW steps through brighter presets (dim,
   normal and bright then apart) and the stock levels, until power-off.
@@ -297,8 +298,19 @@ group.
 
 Use VCO2 as the carrier and silence VCO1. On VCO2 FREQ set the X-Mod type to
 RATIO with a sine wave. **FUNC + TYPE + WAVE** routes the X-Env to the X-Mod
-amount, which gives an FM index envelope. The 1:1 ratio is at ~3 % of the
+amount, which gives an FM index envelope. Fully counterclockwise selects
+1/8 (three octaves down). The 1:1 ratio is at ~3 % of the
 knob, 2:1 at ~6 % and 4:1 at ~12 %.
+
+**X-Mod WAVE (p84).** WAVE cycles through 18 shapes. After sample & hold
+come Voice, FM Metal and Chip Pulse, followed by Organ, Clarinet, Cello,
+Pluck, Oboe, E-Piano, Grain, Bitcrush, Chip Lead and Fifth Harmonic. One
+more press returns to sine. Try Ratio on VCO2 FREQ to hear them as FM
+modulators, or Sync on cutoff to hear their contours at sequencer speed.
+In p85 the instrument generator can also select all 13 added waves. FM
+E-Piano can use Organ or E-Piano on its carrier's pitch, Growl can use
+Voice, Clarinet or Oboe on cutoff, and Glitch can use chip and granular
+shapes. [Wave IDs and sources](docs/patches.md#x-mod-wavetables-p84)
 
 ---
 

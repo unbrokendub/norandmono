@@ -25,6 +25,8 @@
 #define NP_XMOD_FOLLOW 0
 #endif
 #include "np_diag.h"
+#include "np_ratio.h"
+#include "np_waves.h"
 
     .syntax unified
     .cpu cortex-m7
@@ -203,7 +205,6 @@
     .equ UI_QUEUE_RESUME,  0x0815756A          /* after the whole transition */
     .equ NP_NOTE,         (DIAG + D_NOTE)      /* RAM: the blob is flash */
     .equ XMOD_KEYED,      2               /* owner+0x25 marker            */
-    .equ XMOD_RATIOS,     128             /* detents of the ratio knob    */
 
 /* bits in np_flags */
     .equ FLAG_CRC, 0x01
@@ -255,7 +256,7 @@ np_heapsize_ptr:
     .word   np_xmod_pos                  /* +0x54 ratio splice         */
     .word   0                            /* +0x58 ratio values: the source only (p49, room); tests read np_lfo.cpp */
     .word   np_ratio_offset              /* +0x5C (np_lfo.cpp)         */
-    .word   XMOD_RATIOS                  /* +0x60                      */
+    .word   NP_RATIO_COUNT                  /* +0x60                      */
 np_xmod_flags:
     .byte   NP_XMOD_FOLLOW               /* +0x64 0 note, 1 VCO1 pitch */
     .byte   0, 0, 0
@@ -389,6 +390,10 @@ np_led_level:
 #else
     .word 0, 0, 0, 0
 #endif
+    .word np_wave_env, np_wave_common, np_wave_peek, np_wave_next /* +0x238 */
+    .word np_wave_audio                  /* +0x248 inlined audio evaluators */
+    .word NP_WAVE_COUNT                  /* +0x24C legal local-6 values */
+    .word np_wave_led                    /* +0x250 panel WAVE level */
 #if NP_FAST_REPLAY
 
 /* 0x08116160, positive-velocity note start. r10 is saved by the stock
@@ -664,8 +669,8 @@ np_late:
     ldr     r0, =np_flags
     ldrb    r0, [r0]
     lsls    r0, r0, #31                  /* FLAG_CRC into the sign bit */
-    beq     1f
     push    {r4, lr}
+    beq     1f
     ldr     r4, =DIAG
     ldr     r0, =0x08100000
     ldr     r1, =np_crc_len
@@ -675,8 +680,9 @@ np_late:
     ldr     r0, =np_crc_expected
     ldr     r0, [r0]
     str     r0, [r4, #D_CRC_EXP]
+1:  bl      np_waves_init
     pop     {r4, lr}
-1:  ldr     r12, =(ORIG_MAIN | 1)
+    ldr     r12, =(ORIG_MAIN | 1)
     bx      r12
     .ltorg
 
@@ -1035,13 +1041,13 @@ np_xmod_pos:
     bx      r1
 
     /* --- type 3: ratio + live VCO1 pitch --------------------------- */
-2:  vldr    s14, .Lxmod_count            /* 64.0                       */
-    vmul.f32 s14, s15, s14
-    vcvt.u32.f32 s14, s14
-    vmov    r1, s14
-    cmp     r1, #(XMOD_RATIOS - 1)
-    it      hi
-    movhi   r1, #(XMOD_RATIOS - 1)       /* rate == 1.0 would index 64 */
+2:  mov     r2, r0                       /* preserve owner across our leaf decoder */
+    vmov.f32 s0, s15
+    bl      np_ratio_index
+    mov     r1, r0
+    mov     r0, r2
+    cmp     r1, #NP_RATIO_BINS
+    beq     .Lxmod_eighth
     ldr     r2, =np_ratio_offset
     add     r2, r2, r1, lsl #2
     vldr    s15, [r2]                    /* 12 * log2(ratio) / 127     */
@@ -1067,13 +1073,44 @@ np_xmod_pos:
 
     ldr     r1, =(XMOD_RATIO_RET | 1)    /* past both pitch branches   */
     bx      r1
+.Lxmod_eighth:
+    bl      np_ratio_eighth_rate         /* includes the stock setRate call */
+    ldr     r1, =(0x08112CDC | 1)        /* next slot after setRate */
+    bx      r1
     .ltorg
     .align 2
 .Lxmod_semitone:
     .word   0x3C010204                   /* 1.0f / 127.0f              */
-.Lxmod_count:
-    .word   0x43000000                   /* 128.0f                     */
 
+/* Called from the block loop, CParam dispatch and sample-pack generator.
+ * Only r0, s14 and flags are scratch; r2 holds the caller's slot owner.
+ * The panel rounds raw ADC values <=512 to zero (0x0810F18E). Keep
+ * selectable spans above it for 1/4 and 1/2 without moving the centres
+ * of any saved detents. One unit here is 128 raw parameter counts. */
+    .thumb_func
+    .global np_ratio_index
+np_ratio_index:
+    vldr    s14, .Lratio_scale
+    vmul.f32 s14, s0, s14
+    vcvt.u32.f32 s14, s14
+    vmov    r0, s14
+    cmp     r0, #9
+    blo     1f
+    lsrs    r0, r0, #2                   /* original bins; 9..11 = 3/4 */
+    usat    r0, #7, r0                   /* clamp the 1.0 end stop */
+    bx      lr
+1:  cmp     r0, #2
+    blo     2f
+    cmp     r0, #6
+    ite     lo
+    movlo   r0, #0                       /* raw 256..767 = 1/4 */
+    movhs   r0, #1                       /* raw 768..1151 = 1/2 */
+    bx      lr
+2:  movs    r0, #NP_RATIO_BINS           /* raw 0..255 = 1/8 */
+    bx      lr
+    .align 2
+.Lratio_scale:
+    .float 512.0
 
 /* ------------------------------------------------------------------ */
 /* np_wave_* -- the six waveform dispatches in the slot evaluators.    */
@@ -1127,6 +1164,92 @@ np_xmod_pos:
     NP_WAVE np_wave_l_lo, s15, 0x0811153C, 0
     NP_WAVE np_wave_e_hi, s13, 0x08110B4C, 1
     NP_WAVE np_wave_e_lo, s15, 0x08110D68, 0
+
+/* The ADSR parameter evaluator also has an advancing oscillator. Its
+ * stock default arm rejoins with s14 = sample, s0 = unmodulated value. */
+    NP_WAVE np_wave_env, s14, 0x0811C25A, 0
+
+/* The other evaluator has already advanced (or retriggered) its common
+ * phase. Both arms converge here. Preserve its live base and scratch state. */
+    .thumb_func
+np_wave_common:
+    push {r0-r3, r12, lr}
+    vpush {s0-s15}
+    mov r0, r3
+    vldr s0, [r4, #0x34]
+    vldr s1, [r4, #0x3c]
+    bl np_wavetable
+    vstr s0, [sp, #60]
+    vpop {s0-s15}
+    pop {r0-r3, r12, lr}
+    b.w 0x0811C0FE
+
+/* Virtual phase lookup takes the caller's phase in s0. The virtual
+ * advancing method owns the normal {r4,lr} frame and takes one step. */
+    .thumb_func
+np_wave_peek:
+    vldr s1, [r0, #0xac]
+    mov r0, r3
+    b.w np_wavetable
+    .thumb_func
+np_wave_next:
+    sub.w r0, r4, #0x28
+    mov r1, r3
+    bl np_wave_shape
+    pop {r4, pc}
+
+/* Both panel layouts call this immediately before setting LED 46.
+ * The driver saturates at 63. Keep the p83 steps through ID 7, then
+ * use one additional level per ID. r0/r1 are live (driver and LED). */
+    .thumb_func
+np_wave_led:
+    cmp r2, #7
+    ite ls
+    lslls r2, r2, #2
+    addhi r2, #21
+    bx lr
+
+/* The audio IRQ inlines the pitch, cutoff and ADSR evaluators with
+ * constant owner offsets. In their ten default arms only, a BL replaces
+ * the load of 0.0. All core/FP scratch is live across this splice; the
+ * stock function saves LR on entry and assigns it afresh before use.
+ * The table selects the engine slot and the displaced FP destination. */
+    .thumb_func
+np_wave_audio:
+    push {r0-r5, r12, lr}
+    vpush {s0-s15}
+    ldr r0, =(0x08114FB4+5)
+    sub r0, lr, r0
+    lsrs r0, r0, #2
+    adr r2, .Lwave_sites
+    ldrb r2, [r2, r0]
+    and r3, r2, #31
+    lsrs r4, r2, #5
+    add r4, sp, r4, lsl #2
+    ldr r0, =(PROJECT+0x44+0x2e68)
+    ldr r0, [r0, r3, lsl #2]
+    ldrb.w r1, [r0, #0x10d]
+    bl np_wave_shape
+    vstr s0, [r4, #52]                  /* stacked s13/s14/s15 */
+    vpop {s0-s15}
+    pop {r0-r5, r12, pc}
+    .align 2
+.Lwave_sites:
+.macro NP_SITE site, slot, freg
+    .org .Lwave_sites + ((\site - 0x08114FB4) / 4)
+    .byte \slot + 32 * (\freg - 13)
+.endm
+    NP_SITE 0x08114FB4, 4, 15
+    NP_SITE 0x08114FC0, 0, 15
+    NP_SITE 0x08114FD4, 13, 14
+    NP_SITE 0x08114FDC, 9, 14
+    NP_SITE 0x08114FE4, 0, 13
+    NP_SITE 0x08114FEC, 4, 13
+    NP_SITE 0x08114FFC, 9, 15
+    NP_SITE 0x08115008, 15, 14
+    NP_SITE 0x08115010, 16, 14
+    NP_SITE 0x08115018, 14, 14
+    .ltorg
 
 /* ------------------------------------------------------------------ */
 /* np_led_frame / np_led_done: the stock writer leaves CS low after   */

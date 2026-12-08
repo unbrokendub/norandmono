@@ -18,8 +18,10 @@ import test_patch as T
 
 
 def symbol(elf, text):
-    lines = subprocess.check_output(['arm-none-eabi-nm', '-C', str(elf)], text=True).splitlines()
-    matches = [int(l.split()[0], 16) for l in lines if text in l and ' t ' in l]
+    lines = subprocess.check_output(['arm-none-eabi-objdump', '-tC', str(elf)], text=True).splitlines()
+    # The linker puts local constants in .text too. In the sample pack,
+    # leveled()::kMoved has the same nm type and contains the function name.
+    matches = [int(l.split()[0], 16) for l in lines if text in l and l.split()[2:3] == ['F']]
     assert len(matches) == 1, (text, matches)
     return matches[0]
 

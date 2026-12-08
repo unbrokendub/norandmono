@@ -77,29 +77,33 @@ HOLES = [
     (0x0811150C, 0x0811153C, "xmod", 0xA2C1AF05, "LinAD waveform switch, envelope off"),
     (0x08110B1C, 0x08110B4C, "xmod", 0x00AE1785, "ExpAD waveform switch, envelope on"),
     (0x08110D38, 0x08110D68, "xmod", 0x3A7BF2AD, "ExpAD waveform switch, envelope off"),
+    # Complete H4 arms and their cold tails. test_wave_holes.py follows the
+    # stock TBB/TBH tables and checks every live instruction and literal.
+    (0x08110BA0, 0x08110C62, "xmod", 0x0477433C, "ExpAD bypassed waveform arms"),
+    (0x08110C7C, 0x08110CDC, "xmod", 0x1C97D601, "ExpAD bypassed waveform arms"),
+    (0x08110E60, 0x08110EC8, "xmod", 0x44D5798D, "ExpAD bypassed waveform arms"),
+    (0x08111374, 0x08111436, "xmod", 0x57AD11FC, "LinAD bypassed waveform arms"),
+    (0x0811154A, 0x08111684, "xmod", 0x0BBC0191, "LinAD bypassed waveform arms"),
+    (0x0811C748, 0x0811C7D0, "xmod", 0x1F2F6E8F, "QuantizedLinAD bypassed waveform arms"),
+    (0x0811C7E8, 0x0811C860, "xmod", 0xB233EDF0, "QuantizedLinAD bypassed waveform arms"),
+    (0x0811C8E4, 0x0811C960, "xmod", 0x28DC60F1, "QuantizedLinAD bypassed waveform arms"),
+    (0x0811C964, 0x0811CA1E, "xmod", 0x1F9C033A, "QuantizedLinAD bypassed waveform arms"),
+    (0x08110F9C, 0x08111062, "xmod", 0xBD53BC3D, "ExpAD bypassed waveform arms"),
+    (0x08111762, 0x08111828, "xmod", 0xB0105F1C, "LinAD bypassed waveform arms"),
+    (0x08111464, 0x081114B0, "xmod", 0x1503FBB7, "LinAD bypassed waveform arms"),
+    (0x0811CA82, 0x0811CA96, "xmod", 0x92366823, "QuantizedLinAD bypassed waveform arms"),
+    (0x0811CAA8, 0x0811CAC2, "xmod", 0xC6FBECFA, "QuantizedLinAD bypassed waveform arms"),
+    (0x08110F4E, 0x08110F62, "xmod", 0x1EA8785E, "ExpAD bypassed waveform arms"),
+    (0x08110F74, 0x08110F8E, "xmod", 0xCAE437D4, "ExpAD bypassed waveform arms"),
+    (0x08111714, 0x08111728, "xmod", 0xAAD1511D, "LinAD bypassed waveform arms"),
+    (0x0811173A, 0x08111754, "xmod", 0x84C2479D, "LinAD bypassed waveform arms"),
     # Prefixes of the stock TBB arms from the same six H4 dispatches.
     # Each starts after an unconditional exit. Stop before any incoming
     # cold-wrap branch, literal pool, or other reference (tools/holes.py).
-    (0x0811C784, 0x0811C7B6, "xmod", 0x3FA519DA, "QuantizedLinAD square, envelope on"),
-    (0x0811C9AC, 0x0811C9DE, "xmod", 0xC6C85765, "QuantizedLinAD sine, envelope off"),
-    (0x08111374, 0x081113A6, "xmod", 0xBDF89F6F, "LinAD saw, envelope on"),
-    (0x081113B0, 0x081113E2, "xmod", 0x7A8F6FF1, "LinAD square, envelope on"),
-    (0x08110BA0, 0x08110BD2, "xmod", 0xEED0C6F6, "ExpAD saw, envelope on"),
-    (0x08110BDC, 0x08110C0E, "xmod", 0x999A6438, "ExpAD square, envelope on"),
-    (0x0811C748, 0x0811C77A, "xmod", 0x05564E7E, "QuantizedLinAD saw, envelope on"),
-    (0x0811C822, 0x0811C846, "xmod", 0xBFB8AA4E, "QuantizedLinAD sine, envelope on"),
-    (0x0811C8E4, 0x0811C948, "xmod", 0x8128061F, "QuantizedLinAD saw and square, envelope off"),
-    (0x081113FC, 0x08111420, "xmod", 0x63B5651F, "LinAD triangle, envelope on"),
-    (0x0811154A, 0x08111644, "xmod", 0x4A34B0C4, "LinAD waveform arms, envelope off"),
-    (0x08110C28, 0x08110C4C, "xmod", 0x9FA04ED5, "ExpAD triangle, envelope on"),
     # Separate literal pools follow unconditional branches before these arms.
-    (0x0811C7E8, 0x0811C80C, "xmod", 0x91867DC2, "QuantizedLinAD triangle, envelope on"),
-    (0x08110C7C, 0x08110CA0, "xmod", 0x5AA9225A, "ExpAD sine, envelope on"),
     (0x08110D8E, 0x08110E56, "xmod", 0x2225E258, "ExpAD waveform arms, envelope off"),
     # Cold branch targets reached exclusively from the replaced waveform
     # dispatches or their dead arms. Each starts after an unconditional B.
-    (0x08111786, 0x08111828, "xmod", 0xF514D5E2, "LinAD waveform wrap and S&H tails"),
-    (0x08110FC0, 0x08111062, "xmod", 0x36CE956B, "ExpAD waveform wrap and S&H tails"),
     (0x0811CAD0, 0x0811CAF4, "xmod", 0x979A58AE, "QuantizedLinAD sine wrap tails"),
     (0x0811CAFE, 0x0811CBA4, "xmod", 0x19721816, "QuantizedLinAD waveform wrap and S&H tails"),
     (0x0814A738, 0x0814A7A8, "ui_chords", 0x2CCFE6B4, "UI group suppression body"),
@@ -125,6 +129,8 @@ HOLES = [
     (0x081196A4, 0x081196B8, None,           0x0BC965AD, "__malloc_lock body"),
 ]
 HOLE_FILL = b"\xff\xde"           # udf #0xff: a stray jump faults at once
+WAVE_AUDIO_SITES = (0x08114FB4, 0x08114FC0, 0x08114FD4, 0x08114FDC, 0x08114FE4,
+                    0x08114FEC, 0x08114FFC, 0x08115008, 0x08115010, 0x08115018)
 HOLE_OBJ = "build/np_mnrand.o"    # main-loop code, never timed: what may move
 HOLE_MANIFEST = "build/np_holes.json"
 LDS_BUILT = "build/np.ld"
@@ -262,7 +268,7 @@ def write_lds(holes, placed):
 
 
 def assemble(follow_osc1=False, dsp_opt="O3", midi=True, ev_log=True, telemetry=False,
-             holes=(), sample_pack=False, fast_replay=True, sync_load=True):
+             holes=(), sample_pack=False, fast_replay=True, sync_load=True, xmod=True):
     """Build the blob: np_patch.S plus np_lfo.cpp, linked at BLOB_BASE.
 
     Both sources read NP_XMOD_FOLLOW and they have to agree: the parameter
@@ -271,6 +277,7 @@ def assemble(follow_osc1=False, dsp_opt="O3", midi=True, ev_log=True, telemetry=
     """
     os.makedirs("build", exist_ok=True)
     define = ["-DNP_XMOD_FOLLOW=%d" % (1 if follow_osc1 else 0),
+              "-DNP_XMOD_WAVES=%d" % xmod,
               "-DNP_FAST_REPLAY=%d" % fast_replay,
               "-DNP_SYNC_LOAD=%d" % sync_load,
               "-DNP_EV_LOG=%d" % (1 if ev_log else 0),
@@ -436,6 +443,12 @@ class Header:
         self.mod_index_hooks = struct.unpack_from("<5I", blob, 0x210)
         (self.note_eval_select, self.project_journal, self.map_value,
          self.clear_project_map, self.zero_buckets) = struct.unpack_from("<5I", blob, 0x224)
+        self.wave_extra = struct.unpack_from("<4I", blob, 0x238)
+        self.wave_audio, = struct.unpack_from("<I", blob, 0x248)
+        self.wave_count, = struct.unpack_from("<I", blob, 0x24C)
+        self.wave_led, = struct.unpack_from("<I", blob, 0x250)
+        if not 5 <= self.wave_count <= 32:
+            raise ValueError("invalid WAVE count in patch header")
 
     OFF_FLAGS = 0x05
     OFF_WDG_PR = 0x06
@@ -464,7 +477,8 @@ def build(args):
     blob = bytearray(assemble(follow_osc1=args.xmod_follow_osc1,
                               dsp_opt=args.dsp_opt, midi=args.midi,
                               ev_log=args.ev_log, telemetry=args.telemetry, sample_pack=args.sample_pack,
-                              holes=usable_holes(args), fast_replay=args.fast_replay, sync_load=args.sync_load))
+                              holes=usable_holes(args), fast_replay=args.fast_replay,
+                              sync_load=args.sync_load, xmod=args.xmod))
     hdr = Header(blob)
 
     # ---- assemble the final image ------------------------------------
@@ -1025,6 +1039,28 @@ def build(args):
     # the table is why the previous image still cycled 0 -> 1 -> 2 -> 0 from
     # the physical TYPE key.
     if args.xmod:
+        # All three panel actions and the setter must agree with the DSP bank.
+        n = hdr.wave_count
+        for site, old, new in ((0x08156904, "0429", bytes((n - 1, 0x29))),
+                               (0x0815E8D4, "0500", struct.pack("<H", n)),
+                               (0x08150100, "0527", bytes((n, 0x27))),
+                               (0x08150552, "4ff00508", bytes((0x4F, 0xF0, n, 8))),
+                               (0x081506EE, "0523", bytes((n, 0x23)))):
+            poke(site, bytes.fromhex(old), new, "X-LFO WAVE: %d shapes" % n)
+        for site, old in ((0x0814F7D8, "120102f0f002"), (0x0814F8D2, "920002f0fc02")):
+            poke(site, bytes.fromhex(old), thumb_bl(site, hdr.wave_led & ~1) + b"\x00\xbf",
+                 "WAVE level within the six-bit LED range")
+        # Stock keeps its jumptables of five. Each default arm now handles
+        # the added IDs. The six X-Env dispatches already use np_wave_shape.
+        for (site, old), target in zip(((0x0811C456, "9fed017a"), (0x0811C1EC, "dfed027a"),
+                                        (0x081563B2, "9fed010a"), (0x081567AE, "9fed020a")),
+                                       hdr.wave_extra):
+            poke(site, bytes.fromhex(old), thumb_b_w(site, target & ~1), "X-LFO wavetable renderer")
+        for site, old in zip(WAVE_AUDIO_SITES, ("dfed1c7a", "dfed197a", "9fed147a", "9fed127a",
+                                                "dfed106a", "dfed0e6a", "dfed0a7a", "9fed077a",
+                                                "9fed057a", "9fed037a")):
+            poke(site, bytes.fromhex(old), thumb_bl(site, hdr.wave_audio & ~1),
+                 "inlined audio waveform default -> wavetable")
         # The encoder wraps a discrete parameter with `raw % table[local]`
         # in the modulation evaluator at 0x08115804.  Entry 7 is LFOTime.
         # Its five neighbours confirm the reading: entry 6 is 5 (the five
@@ -1038,7 +1074,7 @@ def build(args):
         # The three UI implementations of the type-cycle have a second,
         # independent limit.  In each case the conditional arm selected by
         # `param == 2` is local parameter 7 (X-Mod TYPE); the other arm is
-        # local 6 (five LFO waveforms) and remains untouched.
+        # local 6 (WAVE, expanded separately above).
         #
         # 0x08150020 is the ordinary TYPE action reached by the physical
         # button.  The `moveq r7,#3` below is its modulo divisor.
@@ -1379,7 +1415,7 @@ def build(args):
     print()
     print("enabled fixes :")
     if args.sample_pack:
-        print("  SP  sample pack: ranges +50% each side, pitch -24..+24 st, no loudness predictor")
+        print("  SP  sample pack: ranges +50% each side, pitch -24..+24 st, LV3 gain after transpose")
     print("  A1  fault handlers -> record at 0x%08X, then reset" % hdr.diag)
     print("  A4  _sbrk returns -1 on a full heap")
     print("  B1  heap high-water mark recorded at 0x%08X" % (hdr.diag + 0x34))
@@ -1470,6 +1506,10 @@ def verify_sites(image, log, hdr):
     if any(a == 0x0811CC70 for a, _, _, _ in log):
         expect[0x0811CC70] = ("b", hdr.mod_tick & ~1)
     if any(a == 0x0811BD48 for a, _, _, _ in log):
+        expect.update({site: ("bl", hdr.wave_audio & ~1) for site in WAVE_AUDIO_SITES})
+        expect.update({site: ("bl", hdr.wave_led & ~1) for site in (0x0814F7D8, 0x0814F8D2)})
+        expect.update({site: ("b", target & ~1) for site, target in zip(
+            (0x0811C456, 0x0811C1EC, 0x081563B2, 0x081567AE), hdr.wave_extra)})
         expect[0x0811BD48] = ("b", hdr.xmod_time & ~1)
         expect[0x0811BBA8] = ("b", hdr.xmod_speed & ~1)
         expect[0x08112C88] = ("b", hdr.xmod_pos & ~1)
@@ -1498,14 +1538,14 @@ def verify_sites(image, log, hdr):
 
     # Type 3 is selected by local parameter 7 in three separate UI actions.
     # Verify the complete conditional pairs, not merely a byte that happens
-    # to contain the literal 4: the waveform arm must remain at 5 and local
-    # 6 must remain untouched.
+    # to contain the literal 4: both the WAVE count and its local
+    # index must agree with the corresponding actions.
     # Each of the three UI cycle sites is one `itete` carrying *both* counts:
     # the waveform arm and the X-Mod type arm, plus the two local indices.
     # Verify the whole pair at each site, so a poke that landed on the wrong
     # arm fails the build instead of silently shortening the other list.
     if any(a == 0x08150102 for a, _, _, _ in log):
-        w = "05"                    # the waveform list is stock
+        w = "%02x" % hdr.wave_count
         for addr, want in (
                 (0x081500FE, bytes.fromhex("15bf" + w + "27042706260726")),
                 (0x08150550,
@@ -1713,7 +1753,7 @@ def main():
                    help="TEMPO+FUNC+note randomizes a mod note's knobs independently (stock)")
     b.add_argument("--sample-pack", action="store_true",
                    help="widen recipe ranges by 50%% per side, transpose each generated instrument "
-                        "by -24..+24 semitones and skip loudness prediction (separate output files)")
+                        "by -24..+24 semitones before loudness prediction (separate output files)")
     b.add_argument("--no-black-keys", dest="black_keys", action="store_false", default=True,
                    help="black keys do nothing in mod-note mode (stock)")
     b.add_argument("--no-kit", dest="kit", action="store_false", default=True,

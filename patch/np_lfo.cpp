@@ -32,11 +32,8 @@
  *    timbre dialled in on one note is a different timbre on the next.
  *
  *    Type 3 is what an FM synthesiser actually offers: the modulator sits
- *    at a fixed *ratio* to Oscillator 1's live pitch.  The rate knob stops
- *    being a frequency and becomes a ratio selector, quantised to 128 exact
- *    values.  Taking the base from the live VCO1 coordinate matters: it
- *    includes pitch bend, glide, parameter locks and tuning, so the ratio
- *    does not fall behind the carrier when any of those moves it.
+ *    at one of 129 exact ratios to the played note. The optional
+ *    NP_XMOD_FOLLOW build tracks VCO1 including glide and tuning.
  *
  *    Both handlers are replaced outright rather than patched in place: the
  *    stock dispatch is `cmp #1 / cmp #2 / cmp #0 / else rate = 0`, and a
@@ -50,6 +47,8 @@
 
 #include <stdint.h>
 #include "np_sync.h"
+#include "np_ratio.h"
+#include "np_waves.h"
 #include "np_diag.h"
 
 /* What X-Mod type 3 hangs its ratio on: 0 the played note, 1 VCO1's live
@@ -63,7 +62,7 @@
 /* How many detents the rate knob has in ratio mode, and the two tables that
  * give them meaning.  Defined below, declared here because the position
  * calculation needs them and the tables are more readable at the end. */
-constexpr unsigned kRatioCount = 128u;
+constexpr unsigned kRatioCount = NP_RATIO_COUNT;
 extern "C" const float np_ratio_value[kRatioCount];
 extern "C" const float np_ratio_offset[kRatioCount];
 
@@ -196,7 +195,7 @@ constexpr float kSemitone = 1.0f / 127.0f;
 constexpr float kPitchDiv = 1.0f / 126.0f;
 
 constexpr float kPhaseStart = -0.5f;
-const unsigned kPhase[6] = { 0x34u, 0x58u, 0x84u, 0xA8u, 0xCCu, 0xF0u };
+const uint8_t kPhase[6] = { 0x34u, 0x58u, 0x84u, 0xA8u, 0xCCu, 0xF0u };
 
 /* ---- raw field access ------------------------------------------------- */
 inline uint8_t  &u8 (void *p, unsigned o) { return *reinterpret_cast<uint8_t  *>(reinterpret_cast<char *>(p) + o); }
@@ -243,7 +242,7 @@ inline void *project()
  * harmless there but pointless, so the ends are returned directly.  A NaN
  * position fails `p > 0` and yields entry 0, matching what the stock
  * VCVT produces for one. */
-inline float table_at(const float *tbl, float p)
+__attribute__((noinline)) float table_at(const float *tbl, float p)
 {
     if (!(p > 0.0f))
         return tbl[0];
@@ -256,57 +255,29 @@ inline float table_at(const float *tbl, float p)
     return tbl[i] + (tbl[i + 1u] - tbl[i]) * frac;
 }
 
-/* Position of an audio-rate modulator in the frequency table.
- *
- * The two pitch terms are reproduced from the stock handlers even though
- * both fields are dead in this firmware -- nothing but the zero-initialiser
- * at 0x08147612 ever writes project+0x2F20 or project+0x2F60.  They cost
- * one load and keep the handler equivalent if a later revision starts
- * filling them in.  See the withdrawn G3 note in tools/patch.py. */
-/* Which ratio the rate knob is pointing at.  The knob is a normalised
- * parameter, so 64 detents is `value * 64` with the top one clamped; a
- * value of exactly 1.0 would otherwise index one past the table. */
-inline unsigned ratio_index(float rate)
+__attribute__((noinline, optimize("Os"))) float ratio_base(void *pr)
 {
-    if (!(rate > 0.0f))
-        return 0u;
-    unsigned i = static_cast<unsigned>(rate * static_cast<float>(kRatioCount));
-    return i >= kRatioCount ? kRatioCount - 1u : i;
+#if NP_XMOD_FOLLOW
+    return f32(pr, kPitchOther) * kPitchDiv;
+#else
+    float a = f32(pr, kNoteVco1);
+    float note = (a == f32(pr, kNoteVco2)) ? a : *kNoteHeld;
+    return (note + f32(pr, kTranspose)) * kSemitone;
+#endif
 }
 
-inline float audio_position(void *owner, float rate, bool ratio_mode)
+/* A bass note divided by eight can fall below the stock table's first
+ * entry (MIDI 0). Divide Hz after interpolation so it still keytracks.
+ * Both parameter changes and the per-block splice use this exact path. */
+extern "C" __attribute__((noinline, optimize("Os"))) void np_ratio_eighth_rate(void *owner)
+{
+    float hz = table_at(kFreqTable, ratio_base(project())) * 0.125f;
+    reinterpret_cast<SetRateFn>(kSetRate)(lfo_of(owner), hz);
+}
+
+inline float audio_position(void *owner, float rate)
 {
     void *pr = project();
-
-    /* Type 3: the ratio is taken against the played note and nothing else.
-     *
-     * The stock audio-rate path hangs the modulator off VCO1's live pitch
-     * coordinate, and so did an earlier revision of this mode.  That is the
-     * right answer when VCO1 is the carrier -- it brings glide, pitch bend
-     * and parameter locks with it -- and the wrong one the moment it is
-     * not.  Silence VCO1 and put the FM on VCO2, which is an ordinary way
-     * to use it, and turning VCO1's tune knob drags the modulator around
-     * for no reason the player can see.
-     *
-     * Following the note instead makes the mode self-contained: nothing
-     * but the keyboard, the transpose and the ratio knob moves it.  The
-     * cost is that it does not follow a glide -- the note field holds the
-     * endpoints, not the sweep -- and that it ignores the carrier's own
-     * tuning, so a detuned VCO2 shifts what "ratio 1" means against it.
-     *
-     * NP_XMOD_FOLLOW=1 restores the VCO1 behaviour; see tools/patch.py. */
-#if NP_XMOD_FOLLOW
-    if (ratio_mode)
-        return np_ratio_offset[ratio_index(rate)]
-             + f32(pr, kPitchOther) * kPitchDiv;
-#else
-    if (ratio_mode) {
-        float a = f32(pr, kNoteVco1);
-        float note = (a == f32(pr, kNoteVco2)) ? a : *kNoteHeld;
-        return np_ratio_offset[ratio_index(rate)]
-             + (note + f32(pr, kTranspose)) * kSemitone;
-    }
-#endif
 
     /* Type 2, reproduced from the stock handlers. */
     float p = rate - 0.5f;
@@ -318,9 +289,8 @@ inline float audio_position(void *owner, float rate, bool ratio_mode)
     return p;
 }
 
-/* The body shared by both X-Mod handlers.  `mode` is the X-Mod type and
- * `self` the CParam whose value changed; the rate always comes from the
- * slot's LFOSpeed parameter at owner+0x184, never from `self`.
+/* Both X-Mod handlers pass the slot owner and decoded type. The current
+ * rate is the LFOSpeed parameter at owner+0x184.
  *
  * Two deliberate differences from the stock code:
  *
@@ -332,9 +302,8 @@ inline float audio_position(void *owner, float rate, bool ratio_mode)
  *     Using the rate here makes the two agree.
  *   - The synced division index is clamped to the table (finding G2).
  */
-void xmod_apply(void *self, unsigned mode)
+__attribute__((optimize("Os"))) void xmod_apply(void *owner, unsigned mode)
 {
-    void *owner = pp(self, kOwnerOf);
     float rate = f32(owner, kValue);        /* owner+0x184 = LFOSpeed value */
     float out;
 
@@ -353,10 +322,17 @@ void xmod_apply(void *self, unsigned mode)
     }
 
     case kTypeAudio:
+        u8(owner, kAudioOn) = kAudioFixed;
+        out = table_at(kFreqTable, audio_position(owner, rate));
+        break;
     case kTypeAudioKey: {
-        bool keyed = (mode == kTypeAudioKey);
-        u8(owner, kAudioOn) = keyed ? kAudioKeyed : kAudioFixed;
-        out = table_at(kFreqTable, audio_position(owner, rate, keyed));
+        u8(owner, kAudioOn) = kAudioKeyed;
+        unsigned index = np_ratio_index(rate);
+        if (index == np_ratio::eighth) {
+            np_ratio_eighth_rate(owner);
+            return;
+        }
+        out = table_at(kFreqTable, np_ratio_offset[index] + ratio_base(project()));
         break;
     }
 
@@ -375,7 +351,7 @@ void xmod_apply(void *self, unsigned mode)
 
 } /* namespace */
 
-/* The ratio each detent selects, in two banks of 64.
+/* The two banks retain their index. The sub-octave detent is appended.
  *
  * Detents 0..63 are 0.25 to 16.00 in quarters -- the Dirtywave M8 grid.
  * Every one is a rational p/4, so every one is harmonic: the sidebands all
@@ -440,6 +416,7 @@ extern "C" const float np_ratio_value[kRatioCount] = {
     14.137167f,    14.1421356f,   14.7224321f,   14.8492422f, /* 9*pi/2, 10*sqrt2, 8.5*sqrt3, 10.5*sqrt2 */
     14.9225655f,   15.5563488f,   15.5884571f,   15.707963f, /* 9.5*pi/2, 11*sqrt2, 9*sqrt3, 10*pi/2 */
     16.2634563f,   16.454483f,    16.4933605f,   16.970562f, /* 11.5*sqrt2, 9.5*sqrt3, 10.5*pi/2, 12*sqrt2 */
+    0.125f, /* below the original first detent */
 };
 
 /* The same ratios as table positions: 12 * log2(R) / 127.  Precomputed --
@@ -479,6 +456,7 @@ extern "C" const float np_ratio_offset[kRatioCount] = {
     0.361079156f,  0.361127079f,  0.366608888f,  0.367778033f, /* 9*pi/2, 10*sqrt2, 8.5*sqrt3, 10.5*sqrt2 */
     0.368449479f,  0.37411952f,   0.374400586f,  0.37544167f, /* 9.5*pi/2, 11*sqrt2, 9*sqrt3, 10*pi/2 */
     0.380179077f,  0.381770909f,  0.382092625f,  0.385980695f, /* 11.5*sqrt2, 9.5*sqrt3, 10.5*pi/2, 12*sqrt2 */
+    -36.0f / 127.0f, // used by sample-pack transposition
 };
 
 extern "C" void np_mod_tick(void *slot, uint32_t pos)
@@ -577,7 +555,7 @@ extern "C" void np_xmod_time(void *self)
         f32(owner, kValue) += f32(owner, kDelta);
     }
 
-    xmod_apply(self, mode);
+    xmod_apply(owner, mode);
 }
 
 /* ------------------------------------------------------------------------
@@ -602,7 +580,7 @@ extern "C" void np_xmod_speed(void *self)
      * state to lose. */
     unsigned mode = static_cast<unsigned>(
         f32(owner, kTypeValue) * 65536.0f) & 0xFFu;
-    xmod_apply(self, mode);
+    xmod_apply(owner, mode);
 }
 
 /* ------------------------------------------------------------------------
@@ -777,12 +755,81 @@ extern "C" float np_sine_value(float p)
     return y * x;
 }
 
+namespace {
+constexpr uintptr_t kWaveRam = 0x2000E400u + NP_DIAG_SIZE;
+static_assert(kWaveRam + np_waves::count * sizeof(np_waves::Wave) <= 0x20016000u,
+              "reserve at least 40 KiB below the initial stack");
+inline np_waves::Wave *wave_bank() { return reinterpret_cast<np_waves::Wave *>(kWaveRam); }
+}
+
+// Called before main starts the audio IRQ. No mutable state in flash or heap.
+extern "C" __attribute__((optimize("Os"))) void np_waves_init()
+{
+    using namespace np_waves;
+    constexpr static int8_t sine[32] = {
+        0,25,49,71,90,106,117,125,127,125,117,106,90,71,49,25,
+        0,-25,-49,-71,-90,-106,-117,-125,-127,-125,-117,-106,-90,-71,-49,-25
+    };
+    auto *bank = wave_bank();
+    // Keep every p83 sample, including the original quantisation and phase.
+    const auto *source = reinterpret_cast<const uint8_t *>(&legacy);
+    auto *dest = reinterpret_cast<uint8_t *>(kWaveRam);
+    for (unsigned byte = 0; byte < sizeof legacy; ++byte)
+        dest[byte] = source[byte];
+
+    for (unsigned w = legacy_count; w < count; ++w) {
+        const auto &coeff = partials[w - legacy_count];
+        for (unsigned level = 0; level < 3; ++level) {
+            const unsigned harmonics = (8u >> level) - 1u;
+            int remainder = 64;
+            for (unsigned i = 0; i < 32; ++i) {
+                int sum = remainder;
+                for (unsigned h = 1; h <= harmonics; ++h) {
+                    const unsigned phase = h * i;
+                    sum += coeff[2 * h - 2] * sine[(phase + 8) & 31]
+                         + coeff[2 * h - 1] * sine[phase & 31];
+                }
+                // Carry the fractional part between nodes. The signed
+                // basis sums to zero, so every finished row does too.
+                bank[w][level][i] = static_cast<int8_t>(sum >> 7);
+                remainder = sum & 127;
+            }
+        }
+    }
+}
+
+// At 32 kHz the seventh partial crosses Nyquist above 2.28 kHz, the third
+// above 5.33 kHz. Fade it out before that point, including during rate sweeps.
+extern "C" __attribute__((noinline)) float np_wavetable(unsigned wave, float phase, float step)
+{
+    unsigned row = wave - np_waves::first;
+    if (row >= np_waves::count)
+        return 0.0f;
+    const float speed = __builtin_fabsf(step) * 32.0f;
+    unsigned level = speed >= 5.0f ? 2 : speed >= 2.0f ? 1 : 0;
+    const float position = (phase + 0.5f) * 32.0f;
+    const unsigned i = static_cast<unsigned>(position);
+    const float fraction = position - static_cast<float>(i);
+    const auto sample = [&](unsigned bank) {
+        const int8_t *v = wave_bank()[row][bank];
+        const int a = v[i & 31u];
+        return static_cast<float>(a) + fraction * (v[(i + 1u) & 31u] - a);
+    };
+    float v = sample(level);
+    const float blend = speed - (level == 0 ? 1.0f : 4.0f);
+    if (level < 2 && blend > 0.0f)
+        v += blend * (sample(level + 1) - v);
+    return v * (1.0f / 127.0f);
+}
+
 extern "C" float np_wave_shape(void *owner, unsigned wave)
 {
-    if (wave > 4u)
+    if (wave >= np_waves::first + np_waves::count)
         return 0.0f;                       /* what the stock bail loads */
 
-    const unsigned po = kPhase[wave + 1u]; /* 0x58 0x84 0xA8 0xCC 0xF0 */
+    // The added shapes share the saw phase. setRate and both free/synced
+    // retriggers already maintain it, including on restored Mod Notes.
+    const unsigned po = wave < np_waves::first ? kPhase[wave + 1u] : 0xCCu;
     float step = f32(owner, po + 8u);
     /* np_slot_hold evaluates a held slot once per eight-sample block and
      * raises this flag around the call: one advance here has to cover the
@@ -830,7 +877,7 @@ extern "C" float np_wave_shape(void *owner, unsigned wave)
          * bit-for-bit the stock behaviour.
          *
          * Plain audio rate only.  In ratio mode the same knob picks one of
-         * 128 exact ratios and the top ten of those are real intervals worth
+         * 129 exact ratios and the top ten of those are real intervals worth
          * keeping; free and synced LFOs use it for a period. */
         if (wrapped || (u8(owner, kAudioOn) == kAudioFixed &&
                         f32(owner, kValue) >= kNoiseKnob)) {
@@ -850,6 +897,8 @@ extern "C" float np_wave_shape(void *owner, unsigned wave)
     p -= __builtin_rintf(p);
     f32(owner, po) = p;
 
+    if (wave >= np_waves::first)
+        return np_wavetable(wave, p, step);
     /* the sine needs neither the step nor t: leave before they are built */
     if (wave == 0u)
         return np_sine_value(p);

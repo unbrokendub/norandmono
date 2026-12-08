@@ -10,6 +10,7 @@ enable, the watchdog registers, the sbrk arithmetic and the fault record.
     build/venv/bin/python tests/test_patch.py
 """
 
+import hashlib
 import math
 import struct
 from unicorn import arm_const as uc_arm
@@ -88,7 +89,7 @@ P_TYPE_VALUE = 0x1A4                # LFOTimeCParam's value: the X-Mod type
 NP_NOTE = 0x2000E4B4                # where np_note_hook records the note
 NOTE_HOOK_SITE = 0x081172B0         # the `bl` the note handler makes
 NOTE_HOOK_TAIL = 0x08116D48         # and what it used to call
-RATIO_COUNT = 128                     # detents of the ratio knob
+RATIO_BINS = 128                      # original full-width knob bins
 TEST_MIDI = 36.0                      # comfortably inside the table bounds
 
 
@@ -947,14 +948,15 @@ def ratio_tables(m):
 
 
 def test_xmod_ratio_table(m):
-    print("H -- the ratio table is two banks of 64")
+    print("H -- the two original banks and the split bottom detent")
     import math
 
-    check("128 detents", m.ratio_count, RATIO_COUNT)
+    check("129 ratios", m.ratio_count, RATIO_BINS + 1)
     val, off = ratio_tables(m)
-    lower, upper = val[:64], val[64:]
+    lower, upper = val[:64], val[64:RATIO_BINS]
+    check("extra detent is one eighth", val[RATIO_BINS:], [0.125])
 
-    # bank 1: the quarter grid, 0.25 .. 8.00.  Every value is a rational
+    # bank 1: the quarter grid, 0.25 .. 16.00. Every value is a rational
     # p/4, so every value is harmonic -- this is the pitched half.
     worst = max(abs(v - 0.25 * (i + 1)) for i, v in enumerate(lower))
     close("bank 1 is 0.25 * (index + 1)", worst, 0.0, 1e-6)
@@ -1022,7 +1024,7 @@ def test_xmod_ratio(m):
           % ("live VCO1" if osc1 else "the played note"))
 
     def rig_for(idx, note=NOTE, xpose=XPOSE, pitch=TEST_PITCH, slot=8):
-        return XModRig(m, rate=(idx + 0.5) / RATIO_COUNT, slot_id=slot,
+        return XModRig(m, rate=(idx + 0.5) / RATIO_BINS, slot_id=slot,
                        note=note, transpose=xpose, pitch=pitch)
 
     unison = rig_for(3).rate_for(3)
@@ -1088,13 +1090,50 @@ def test_xmod_ratio(m):
     print()
     print("np_xmod_time -- the knob covers every detent and stops at the top")
     seen = set()
-    for i in range(RATIO_COUNT):
+    for i in range(RATIO_BINS):
         seen.add(rig_for(i).rate_for(3))
-    check("all 64 ratios reachable and distinct", len(seen), RATIO_COUNT)
+    check("all 128 legacy detent centres still distinct", len(seen), RATIO_BINS)
     top = XModRig(m, rate=1.0, slot_id=8, note=NOTE, transpose=XPOSE,
                   pitch=TEST_PITCH).rate_for(3)
-    last = rig_for(RATIO_COUNT - 1).rate_for(3)
+    last = rig_for(RATIO_BINS - 1).rate_for(3)
     check("knob at 1.0 clamps to the last detent", top, last)
+
+
+def test_xmod_eighth(m):
+    # Exercise TYPE, RATE and the installed block-loop hook. The latter runs
+    # without a parameter callback, as it does when only the note changes.
+    rig = XModRig(m, rate=0, slot_id=8)
+    for note in (0, 24, 60, 69, 127):
+        rig.set_note(note)
+        rig.set_pitch(pitch_for_midi(note))
+        unison = table_at(m, FREQ_TABLE, note / 127)
+        for raw, semitones in ((0, -36), (255, -36), (256, -24), (512, -24), (767, -24),
+                               (768, -12), (1151, -12), (1152, 12 * math.log2(.75)),
+                               (1535, 12 * math.log2(.75)), (1536, 0)):
+            rate = raw / 65536
+            want = unison / 8 if raw < 256 else table_at(m, FREQ_TABLE, (note + semitones) / 127)
+            # Single-precision VFP pitch arithmetic is relative to frequency.
+            hz_tolerance = max(1e-5, want * 6e-7)
+            rig.set_value(0, rate)
+            label = 'MIDI %d raw %d' % (note, raw)
+            close(label + ' TYPE Hz', rig.rate_for(3), want, hz_tolerance)
+            calls = rig.run_speed()
+            check(label + ' RATE writes', len(calls), 1)
+            close(label + ' RATE Hz', calls[0][1], want, hz_tolerance)
+            # Start before the patched branch with stock loop invariants and
+            # read the actual setRate destination and frequency for every bin.
+            rig.clear_calls()
+            m.uc.reg_write(UC_ARM_REG_R0, rig.owner0)
+            m.uc.reg_write(uc_arm.UC_ARM_REG_R5, FAKE_PROJECT + P_PITCH_OTHER - 0xEDC)
+            m.uc.reg_write(uc_arm.UC_ARM_REG_R7, FREQ_TABLE)
+            m.uc.reg_write(uc_arm.UC_ARM_REG_SL, FREQ_TABLE + 256 * 4)
+            for reg, f in ((uc_arm.UC_ARM_REG_S16, 0.), (UC_ARM_REG_S18, 1 / 126),
+                           (uc_arm.UC_ARM_REG_S19, 256.)):
+                m.uc.reg_write(reg, struct.unpack('<I', struct.pack('<f', f))[0])
+            m.uc.emu_start(0x08112C7D, 0x08112CDC, count=500)
+            check(label + ' block rejoins at the next slot', m.uc.reg_read(UC_ARM_REG_PC), 0x08112CDC)
+            check(label + ' block writes one LFO', [addr for addr, _ in rig.calls], [rig.owner0 + 0x28])
+            close(label + ' block Hz', rig.calls[0][1], want, hz_tolerance)
 
 
 def test_xmod_speed(m):
@@ -1205,7 +1244,7 @@ def test_xmod_splice(m):
                 as_float(uc.reg_read(UC_ARM_REG_S15)))
 
     def knob_for(i):
-        return (i + 0.5) / RATIO_COUNT
+        return (i + 0.5) / RATIO_BINS
 
     # flag 1 -- stock audio rate, both displaced instructions reproduced and
     # the loop's own pitch branch left to do its work
@@ -1244,7 +1283,7 @@ def test_xmod_splice(m):
 
     _, s15 = run_ratio(1.0)
     close("knob at 1.0 clamps to the last detent", s15,
-          off[RATIO_COUNT - 1] + base, 1e-6)
+          off[RATIO_BINS - 1] + base, 1e-6)
 
     # the property the mode exists for, measured on the splice itself
     if m.follow_osc1:
@@ -1289,9 +1328,9 @@ def test_xmod_splice(m):
     # symptom was that it stopped doing anything
     rig.set_note_slide(48.0, 60.0)
     seen = {round(run(2, TEST_PITCH, knob_for(i))[1], 7)
-            for i in range(RATIO_COUNT)}
-    check("all 64 detents still distinct while sliding", len(seen),
-          RATIO_COUNT)
+            for i in range(RATIO_BINS)}
+    check("all 128 legacy detents still distinct while sliding", len(seen),
+          RATIO_BINS)
 
     print()
     print("np_xmod_pos -- the splice must not clobber the loop's live state")
@@ -1388,11 +1427,9 @@ def test_wave_shape(m):
         _, p = shape(wave, 0.0, 0.1)
         close("wave %d otherwise just advances" % wave, p, 0.1, 1e-6)
 
-    check("an out-of-range waveform gives 0.0, as the stock bail did",
-          shape(0, 0.0, 0.1)[0] is not None, True)
     setup(0.0, 0.1)
-    m.call(m.wave_shape, r0=SLOT, r1=7)
-    close("waveform 7 -> 0.0", as_float(uc.reg_read(UC_ARM_REG_S0)), 0.0, 0.0)
+    m.call(m.wave_shape, r0=SLOT, r1=18)
+    close("out-of-range waveform 18 -> 0.0", as_float(uc.reg_read(UC_ARM_REG_S0)), 0.0, 0.0)
 
     # sample and hold: stock stores the advanced phase, then tests it
     setup(0.0, 0.1)
@@ -1481,10 +1518,31 @@ def test_wave_shape(m):
     check("and it is not a held value repeating",
           len(set(seqs[0])) > 250, True)
 
-    setup(0.0, 0.1)
-    m.call(m.wave_shape, r0=SLOT, r1=5)
-    close("waveform 5 is still 0.0 -- no sixth waveform was added",
-          as_float(uc.reg_read(UC_ARM_REG_S0)), 0.0, 0.0)
+    # Exercise the same pre-main path as a warm boot with dirty DTCM.
+    start = m.diag + m.diag_size
+    uc.mem_write(start - 1, bytes([0xA5]) * (13 * 96 + 2))
+    uc.mem_write(BLOB + 5, bytes([0]))  # skip the optional whole-image CRC
+    m.call(m.late, count=200000)
+    assert uc.reg_read(UC_ARM_REG_PC) == STOP
+    assert uc.mem_read(start - 1, 1) == uc.mem_read(start + 13 * 96, 1) == b'\xa5'
+    bank = bytes(uc.mem_read(start, 13 * 96))
+    check("all three p83 tables match the released image",
+          hashlib.sha256(bank[:288]).hexdigest(),
+          "6e2e9b0053b48eed871c7fcc98fb9314b39b1bc0c6afb2ca0615b2df77dffbba")
+    for row in range(13):
+        for level, harmonics in enumerate((7, 3, 1)):
+            nodes = struct.unpack_from('32b', bank, row * 96 + level * 32)
+            assert sum(nodes) == 0 and min(nodes) < 0 < max(nodes)
+            # Above the chosen cutoff only signed-byte rounding noise remains.
+            for h in range(harmonics + 1, 17):
+                real = sum(x * math.cos(2 * math.pi * h * j / 32) for j, x in enumerate(nodes))
+                imag = sum(x * math.sin(2 * math.pi * h * j / 32) for j, x in enumerate(nodes))
+                assert math.hypot(real, imag) / 16 < 1.5, (row, level, h)
+    for wave in range(5, 18):
+        cycle = [shape(wave, i / 32.0 - 0.5, 0.0)[0] for i in range(32)]
+        check("table %d is bipolar, bounded and DC-free" % wave,
+              -1.0 <= min(cycle) < -0.3 and 0.1 < max(cycle) <= 1.0
+              and abs(sum(cycle)) < 1e-5, True)
 
     # and the naive parabola it replaces, for the record
     par = []
@@ -1880,11 +1938,11 @@ def test_xmod_ui(m):
     img = m.img
     off = lambda a: a - BASE
     for addr, want, what in (
-            (0x081500FE, "15bf0527042706260726", "direct"),
-            (0x08150550, "15bf4ff005084ff0040806270727", "alternate"),
-            (0x081506EA, "15bf042305234ff007094ff00609", "batch")):
+            (0x081500FE, "15bf1227042706260726", "direct"),
+            (0x08150550, "15bf4ff012084ff0040806270727", "alternate"),
+            (0x081506EA, "15bf042312234ff007094ff00609", "batch")):
         got = img[off(addr):off(addr) + len(want) // 2].hex()
-        check("TYPE cycle (%s): waveforms 5, types 4" % what, got, want)
+        check("TYPE cycle (%s): waveforms 18, types 4" % what, got, want)
 
 
 def test_xmod_data(m):
@@ -1894,8 +1952,8 @@ def test_xmod_data(m):
     off = lambda a: a - BASE
     check("wrap table entry 7 (X-Mod type count)",
           struct.unpack_from("<H", img, off(0x0815E8D6))[0], 4)
-    check("entry 6 (LFO waveforms) untouched -- H5 needs no new waveform",
-          struct.unpack_from("<H", img, off(0x0815E8D4))[0], 5)
+    check("entry 6 (X-LFO waveform count)",
+          struct.unpack_from("<H", img, off(0x0815E8D4))[0], 18)
     check("entry 8 (X-Env destinations) untouched",
           struct.unpack_from("<H", img, off(0x0815E8D8))[0], 2)
     # owner+0x10C is read in five places across the image and stock never
@@ -1927,15 +1985,15 @@ def test_xmod_data(m):
     # own `% 3`; the generic parameter wrap table alone cannot change them.
     # Check their whole conditional pairs so the waveform's five choices and
     # local index 6 cannot be accidentally changed along with X-Mod type.
-    check("direct TYPE/WAVE cycle: type four, waveform five",
+    check("direct TYPE/WAVE cycle: type four, waveform eighteen",
           img[off(0x081500FE):off(0x08150108)].hex(),
-          "15bf0527042706260726")
-    check("alternate TYPE/WAVE cycle: type four, waveform five",
+          "15bf1227042706260726")
+    check("alternate TYPE/WAVE cycle: type four, waveform eighteen",
           img[off(0x08150550):off(0x0815055E)].hex(),
-          "15bf4ff005084ff0040806270727")
-    check("batch TYPE/WAVE cycle: type four, waveform five",
+          "15bf4ff012084ff0040806270727")
+    check("batch TYPE/WAVE cycle: type four, waveform eighteen",
           img[off(0x081506EA):off(0x081506F8)].hex(),
-          "15bf042305234ff007094ff00609")
+          "15bf042312234ff007094ff00609")
 
 
 def test_lfo_tick(m):
@@ -2275,7 +2333,7 @@ def main():
               test_wiring, test_lfo_tick, test_midi_clock_lfo_path,
               test_stock_lfo_refresh_path, test_xmod_data,
               test_xmod_ui, test_xmod_ratio_table, test_xmod_type,
-              test_xmod_ratio, test_xmod_speed, test_xmod_splice,
+              test_xmod_ratio, test_xmod_eighth, test_xmod_speed, test_xmod_splice,
               test_sine, test_waveforms, test_sample_hold,
               test_wave_shape, test_midi_tx, test_led_frame,
               test_ui_queue_pop, test_scan_rearm):

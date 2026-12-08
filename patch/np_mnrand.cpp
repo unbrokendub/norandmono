@@ -24,6 +24,8 @@
 #include <stdint.h>
 #include "np_diag.h"
 #include "np_sync.h"
+#include "np_ratio.h"
+#include "np_waves.h"
 
 extern "C" unsigned np_ui_pressed(void *ui, unsigned key);
 
@@ -31,7 +33,7 @@ extern "C" unsigned np_ui_pressed(void *ui, unsigned key);
 #define NP_SAMPLE_PACK 0
 #endif
 #if NP_SAMPLE_PACK
-extern "C" const float np_ratio_offset[128];
+extern "C" const float np_ratio_offset[NP_RATIO_COUNT];
 #endif
 
 namespace {
@@ -77,6 +79,30 @@ enum Local : unsigned {
 /* X-Mod waveforms and types, as the WAVE and TYPE keys cycle them */
 enum : unsigned { W_SINE, W_TRI, W_SQUARE, W_SAW, W_SH };
 enum : unsigned { T_LFO, T_SYNCED, T_AUDIO, T_RATIO };
+static_assert(W_SH + 1 == np_waves::first);
+
+// One draw per routed slot. Repeated entries give each recipe its weighting.
+#if NP_XMOD_WAVES
+using np_waves::Id;
+constexpr uint8_t kOperatorWave[] = {W_SINE, W_SINE, W_SINE, W_SINE, W_TRI, W_SQUARE, Id::FmMetal, Id::FifthHarmonic};
+constexpr uint8_t kCarrierModWave[] = {W_SINE, W_SINE, W_SINE, W_SINE, W_SINE, W_TRI, Id::Organ, Id::EPiano};
+constexpr uint8_t kFilterFmWave[] = {W_SINE, W_SINE, W_TRI, W_SAW, W_SQUARE, Id::Voice, Id::Oboe, Id::Clarinet};
+constexpr uint8_t kWobbleWave[] = {W_SINE, W_SINE, W_TRI, W_TRI, W_SAW, W_SQUARE, W_SH, Id::Cello, Id::Pluck, Id::Organ};
+// Double each old bucket. Keep the S&H buckets intact since audio-rate
+// noise affects the gain and mute checks, and split the four periodic ones.
+constexpr uint8_t kGlitchWave[] = {W_SH, W_SH, W_SH, W_SH, W_SH, W_SH, W_SQUARE, Id::ChipPulse,
+                                   W_SAW, Id::Bitcrush, W_TRI, Id::Grain, W_SINE, Id::ChipLead};
+constexpr auto &kGrowlWave = kFilterFmWave;
+constexpr auto &kCutoffMotionWave = kWobbleWave;
+#else
+constexpr uint8_t kOperatorWave[] = {W_SINE, W_SINE, W_SINE, W_SINE, W_TRI, W_SQUARE};
+constexpr uint8_t kCarrierModWave[] = {W_SINE, W_SINE, W_SINE, W_SINE, W_TRI};
+constexpr uint8_t kFilterFmWave[] = {W_SINE, W_SINE, W_TRI, W_SAW, W_SQUARE};
+constexpr uint8_t kWobbleWave[] = {W_SINE, W_SINE, W_SINE, W_TRI, W_TRI, W_SAW, W_SQUARE, W_SH};
+constexpr uint8_t kGlitchWave[] = {W_SH, W_SH, W_SH, W_SQUARE, W_SAW, W_TRI, W_SINE};
+constexpr uint8_t kGrowlWave[] = {W_SINE, W_TRI, W_SAW, W_SQUARE};
+constexpr uint8_t kCutoffMotionWave[] = {W_SINE, W_TRI, W_TRI, W_SAW, W_SQUARE, W_SH};
+#endif
 
 /* What 0x0811702C resets a mod note's bank to before its records replay:
  * the base from the defaults table, locals 1-5 centred, 6-8 zero.  A
@@ -96,12 +122,86 @@ template <unsigned V> struct K { static constexpr unsigned v = V; };
 /* p43: a recipe call whose arguments are all constants takes them from a
  * table in flash -- one load instead of eight arguments, four of them on
  * the stack: the bootloader caps the image at 512 KB (protocol.md 3.3) */
+#if NP_SAMPLE_PACK
+/* Many bounds end in 00, and 7FFF and FFFF are common endpoints.
+ * Store every high byte and use one mask per recipe call to mark explicit
+ * low bytes. Decoding only happens while generating a new sound. */
+constexpr uint8_t default_low(unsigned high) { return (high & 127u) == 127u ? 255u : 0u; }
+template <unsigned... V> struct PackedBounds {
+    static_assert(sizeof...(V) <= 8 && ((V <= 0xffffu) && ...));
+    static constexpr unsigned extra(unsigned v) { return (v & 255u) != default_low(v >> 8); }
+    struct Bytes { uint8_t data[1 + sizeof...(V) + (extra(V) + ...)]; };
+    static constexpr Bytes pack() {
+        Bytes out{};
+        unsigned pos = 1, bit = 1;
+        const unsigned bounds[] = {V...};
+        for (unsigned v : bounds) {
+            out.data[pos++] = v >> 8;
+            if (extra(v)) {
+                out.data[0] |= bit;
+                out.data[pos++] = v & 255u;
+            }
+            bit <<= 1;
+        }
+        return out;
+    }
+    static constexpr Bytes encoded = pack();
+};
+#define RECIPE_BOUNDS(...) (PackedBounds<__VA_ARGS__>::encoded.data)
+
+void unpack_bounds(const uint8_t *src, uint16_t *dst, unsigned count)
+{
+    unsigned mask = *src++;
+    while (count--) {
+        const unsigned high = *src++;
+        const unsigned low = mask & 1u ? *src++ : default_low(high);
+        *dst++ = uint16_t((high << 8) | low);
+        mask >>= 1;
+    }
+}
+#else
 template <unsigned... V> struct Tbl { static constexpr uint16_t v[sizeof...(V)] = {V...}; };
-#define KFILTER(...) (Tbl<__VA_ARGS__>::v)
-#define KADSR(...) (Tbl<__VA_ARGS__>::v)
-#define KXENV(...) (Tbl<__VA_ARGS__>::v)
-/* consecutive bases: (slot, lo, hi) triples, applied in order */
-#define KBASES(...) Tbl<__VA_ARGS__>::v, unsigned(sizeof(Tbl<__VA_ARGS__>::v) / 6)
+#define RECIPE_BOUNDS(...) (Tbl<__VA_ARGS__>::v)
+#endif
+#define KFILTER(...) RECIPE_BOUNDS(__VA_ARGS__)
+#define KADSR(...) RECIPE_BOUNDS(__VA_ARGS__)
+#define KXENV(...) RECIPE_BOUNDS(__VA_ARGS__)
+/* A base-range header stores the five-bit slot and three flags. Always
+ * store the high byte of a bound, omit a zero low byte, and omit a high
+ * bound equal to the low bound. All widths are decided at compile time. */
+template <unsigned... V> struct BaseRanges {
+    static_assert(sizeof...(V) % 3 == 0 && kSlots <= 32);
+    static constexpr unsigned count = sizeof...(V) / 3;
+    static constexpr uint16_t words[] = {V...};
+    static constexpr unsigned size() {
+        unsigned n = 0;
+        for (unsigned i = 0; i < count * 3; i += 3) {
+            const unsigned lo = words[i + 1], hi = words[i + 2];
+            n += 2 + bool(lo & 255) + (hi != lo ? 1 + bool(hi & 255) : 0);
+        }
+        return n;
+    }
+    struct Bytes { uint8_t data[size()]; };
+    static constexpr Bytes pack() {
+        Bytes bytes{};
+        unsigned n = 0;
+        for (unsigned i = 0; i < count * 3; i += 3) {
+            const unsigned slot = words[i], lo = words[i + 1], hi = words[i + 2];
+            if (slot >= kSlots)
+                __builtin_trap(); // an invalid constant table fails to compile
+            bytes.data[n++] = slot | (lo & 255 ? 32 : 0) | (hi & 255 ? 64 : 0) | (hi != lo ? 128 : 0);
+            bytes.data[n++] = lo >> 8;
+            if (lo & 255) bytes.data[n++] = lo & 255;
+            if (hi != lo) {
+                bytes.data[n++] = hi >> 8;
+                if (hi & 255) bytes.data[n++] = hi & 255;
+            }
+        }
+        return bytes;
+    }
+    static constexpr Bytes encoded = pack();
+};
+#define KBASES(...) BaseRanges<__VA_ARGS__>::encoded.data, BaseRanges<__VA_ARGS__>::count
 
 constexpr unsigned clamp16(int v) { return v < 0 ? 0u : v > 0xFFFF ? 0xFFFFu : unsigned(v); }
 
@@ -355,14 +455,40 @@ struct Patch {
     }
     void base(unsigned slot, unsigned lo, unsigned hi) { set(slot, BASE, draw(slot, lo, hi)); }
 
-    __attribute__((noinline)) void bases(const uint16_t *t, unsigned n)
+    __attribute__((noinline)) void bases(const uint8_t *t, unsigned n)
     {
-        for (; n; --n, t += 3)
-            set(t[0], BASE, t[1] == t[2] ? t[1] : draw(t[0], t[1], t[2]));
+        for (; n; --n) {
+            const unsigned flags = *t++, slot = flags & 31;
+            unsigned value = unsigned(*t++) << 8;
+            if (flags & 32) value |= *t++;
+            if (flags & 128) {
+                unsigned hi = unsigned(*t++) << 8;
+                if (flags & 64) hi |= *t++;
+                value = draw(slot, value, hi);
+            }
+            set(slot, BASE, value);
+        }
     }
     __attribute__((noinline)) void filter(const uint16_t *t) { filter(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]); }
     __attribute__((noinline)) void adsr(const uint16_t *t) { adsr(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]); }
     __attribute__((noinline)) void xenv(unsigned slot, const uint16_t *t) { xenv(slot, t[0], t[1], t[2], t[3], t[4], t[5]); }
+#if NP_SAMPLE_PACK
+    void filter(const uint8_t *packed) {
+        uint16_t t[8];
+        unpack_bounds(packed, t, 8);
+        filter(t);
+    }
+    void adsr(const uint8_t *packed) {
+        uint16_t t[8];
+        unpack_bounds(packed, t, 8);
+        adsr(t);
+    }
+    void xenv(unsigned slot, const uint8_t *packed) {
+        uint16_t t[6];
+        unpack_bounds(packed, t, 6);
+        xenv(slot, t);
+    }
+#endif
     /* the shared main envelope (amp and filter) */
     void adsr(unsigned a_lo, unsigned a_hi, unsigned d_lo, unsigned d_hi,
               unsigned s_lo, unsigned s_hi, unsigned r_lo, unsigned r_hi)
@@ -477,8 +603,8 @@ unsigned metallic(Gen &g) { return 64u + g.below(48); }
 void op_fm(Patch &p, Gen &g, unsigned slot, unsigned detent, unsigned i_lo, unsigned i_hi,
            unsigned d_lo, unsigned d_hi, unsigned stay_hi)
 {
-    static const uint8_t kWave[] = {W_SINE, W_SINE, W_SINE, W_SINE, W_TRI, W_SQUARE};
-    p.xmod(slot, g.pick(kWave), T_RATIO, ratio_detent(detent),
+
+    p.xmod(slot, g.pick(kOperatorWave), T_RATIO, ratio_detent(detent),
            stay_hi > 0x8000u ? g.range(0x8000, stay_hi) : 0x8000u);
     p.set(slot, XENV_DEST, 1);
     p.xenv(slot, 0, 0, d_lo, d_hi, i_lo, i_hi);
@@ -498,13 +624,13 @@ void am(Patch &p, Gen &g, unsigned slot, unsigned type, unsigned rate, unsigned 
 
 void filter_fm(Patch &p, Gen &g, unsigned type, unsigned rate, unsigned d_lo, unsigned d_hi, bool fade)
 {
-    static const uint8_t kWave[] = {W_SINE, W_SINE, W_TRI, W_SAW, W_SQUARE};
+
     if (fade) {
-        p.xmod(CUTOFF, g.pick(kWave), type, rate, 0x8000);
+        p.xmod(CUTOFF, g.pick(kFilterFmWave), type, rate, 0x8000);
         p.set(CUTOFF, XENV_DEST, 1);
         p.xenv(CUTOFF, 0, RAW(xatk(60)), RAW(xdec(40)), RAW(xdec(900)), d_lo, d_hi);
     } else {
-        p.xmod(CUTOFF, g.pick(kWave), type, rate, g.range(d_lo, d_hi));
+        p.xmod(CUTOFF, g.pick(kFilterFmWave), type, rate, g.range(d_lo, d_hi));
     }
 }
 
@@ -1180,7 +1306,7 @@ void glitch(Patch &p, Gen &g)
             continue;
         used |= 1u << d;
         --n;
-        static const uint8_t kWave[] = {W_SH, W_SH, W_SH, W_SQUARE, W_SAW, W_TRI, W_SINE};
+
         static const uint8_t kType[] = {T_SYNCED, T_SYNCED, T_SYNCED, T_AUDIO, T_AUDIO, T_AUDIO,
                                          T_AUDIO, T_RATIO, T_RATIO, T_LFO};
         const unsigned type = g.pick(kType);
@@ -1197,7 +1323,7 @@ void glitch(Patch &p, Gen &g)
                             : type == T_RATIO ? ratio_detent(g.below(128))
                             : type == T_SYNCED ? division(g.irange(D_4, D_32))
                             : g.range(0, 0xFFFF);
-        p.xmod(d, g.pick(kWave), type, rate, amt);
+        p.xmod(d, g.pick(kGlitchWave), type, rate, amt);
         if (d != VOLUME && g.chance(40))
             p.xenv(d, KXENV(0, RAW(xatk(10)), RAW(xdec(5)), RAW(xdec(300)), 0x9000, 0xF000));
     }
@@ -1270,7 +1396,7 @@ void drop(Patch &p, Gen &g)
 void fm_index(Patch &p, Gen &g, unsigned detent, unsigned d_lo, unsigned d_hi,
               unsigned a_lo, unsigned a_hi)
 {
-    p.xmod(VCO2_TUNE, g.chance(80) ? W_SINE : W_TRI, T_RATIO, ratio_detent(detent), 0x8000);
+    p.xmod(VCO2_TUNE, g.pick(kCarrierModWave), T_RATIO, ratio_detent(detent), 0x8000);
     p.set(VCO2_TUNE, XENV_DEST, 1);
     p.xenv(VCO2_TUNE, 0, 0, d_lo, d_hi, a_lo, a_hi);
 }
@@ -1437,24 +1563,24 @@ void wobble(Patch &p, Gen &g)
      * base of 30 left the filter shut most of the cycle) */
     p.filter(KFILTER(RAW(cutoff(55)), RAW(cutoff(85)), 0x3000, 0xD000, kLp, kLp, kFenv0, kFenv0));
     static const uint8_t kDiv[] = {D_2, D_4, D_4, D_4T, D_8, D_8, D_8T, D_16, D_16, D_32};
-    static const uint8_t kWave[] = {W_SINE, W_SINE, W_SINE, W_TRI, W_TRI, W_SAW, W_SQUARE, W_SH};
+
     const unsigned div = division(g.pick(kDiv));
     switch (g.below(6)) {
     case 0:     /* the colour wobbles, low-pass to band-pass */
         p.base(COLOR, 0x5000, 0x8000);
-        p.xmod(COLOR, g.pick(kWave), T_SYNCED, div, g.range(RAW(norm(0.15)), RAW(norm(0.35))));
+        p.xmod(COLOR, g.pick(kWobbleWave), T_SYNCED, div, g.range(RAW(norm(0.15)), RAW(norm(0.35))));
         p.base(CUTOFF, RAW(cutoff(60)), RAW(cutoff(95)));
         break;
     case 1:     /* the waveform wobbles */
-        p.xmod(VCO1_WAVE, g.pick(kWave), T_SYNCED, div, g.range(RAW(norm(0.2)), RAW(norm(0.5))));
-        p.xmod(CUTOFF, g.pick(kWave), T_SYNCED, div, g.range(RAW(cuts(10)), RAW(cuts(40))));
+        p.xmod(VCO1_WAVE, g.pick(kWobbleWave), T_SYNCED, div, g.range(RAW(norm(0.2)), RAW(norm(0.5))));
+        p.xmod(CUTOFF, g.pick(kWobbleWave), T_SYNCED, div, g.range(RAW(cuts(10)), RAW(cuts(40))));
         break;
     default:
-        p.xmod(CUTOFF, g.pick(kWave), T_SYNCED, div, g.range(RAW(cuts(25)), RAW(cuts(70))));
+        p.xmod(CUTOFF, g.pick(kWobbleWave), T_SYNCED, div, g.range(RAW(cuts(25)), RAW(cuts(70))));
         break;
     }
     if (g.chance(30) && untouched(p, RESO))     /* the resonance with it */
-        p.xmod(RESO, g.pick(kWave), T_SYNCED, div, g.range(RAW(norm(0.1)), RAW(norm(0.3))));
+        p.xmod(RESO, g.pick(kWobbleWave), T_SYNCED, div, g.range(RAW(norm(0.1)), RAW(norm(0.3))));
     p.adsr(KADSR(0, 0, RAW(env(400)), RAW(env(2500)), RAW(level(0.75)), RAW(level(1.0)), RAW(env(20)), RAW(env(200))));
     p.base(VOLUME, 0xB000, 0xC800);
 }
@@ -1473,11 +1599,11 @@ void growl(Patch &p, Gen &g)
         p.base(VCO2_VOL, 0x4000, 0x8800);
     }
     p.filter(KFILTER(RAW(cutoff(45)), RAW(cutoff(100)), 0x2000, 0xC000, kLp, kLp, kFenv0, RAW(cuts(20))));
-    static const uint8_t kWave[] = {W_SINE, W_TRI, W_SAW, W_SQUARE};
+
     if (g.chance(50))       /* a ratio: the growl's timbre follows the note */
-        p.xmod(CUTOFF, g.pick(kWave), T_RATIO, ratio_detent(harmonic(st, g.chance(50) ? 4 : 8)), 0x8000);
+        p.xmod(CUTOFF, g.pick(kGrowlWave), T_RATIO, ratio_detent(harmonic(st, g.chance(50) ? 4 : 8)), 0x8000);
     else
-        p.xmod(CUTOFF, g.pick(kWave), T_AUDIO, audio_st(g.irange(-24, 24)), 0x8000);
+        p.xmod(CUTOFF, g.pick(kGrowlWave), T_AUDIO, audio_st(g.irange(-24, 24)), 0x8000);
     if (g.chance(40))
         p.set(CUTOFF, XMOD_AMT, g.range(RAW(cuts(3)), RAW(cuts(20))));
     p.set(CUTOFF, XENV_DEST, 1);
@@ -2354,9 +2480,9 @@ void spice(Patch &p, Gen &g)
         }
         case 0:     /* the cutoff wanders, freely or with the tempo */
             if (untouched(p, CUTOFF)) {
-                static const uint8_t kWave[] = {W_SINE, W_TRI, W_TRI, W_SAW, W_SQUARE, W_SH};
+
                 const bool sync = g.chance(40);
-                p.xmod(CUTOFF, g.pick(kWave), sync ? T_SYNCED : T_LFO,
+                p.xmod(CUTOFF, g.pick(kCutoffMotionWave), sync ? T_SYNCED : T_LFO,
                        sync ? division(g.irange(D_1, D_16)) : g.range(RAW(lfo_hz(0.05)), RAW(lfo_hz(4))),
                        g.range(RAW(cuts(3)), RAW(cuts(25))));
                 done = true;
@@ -2551,7 +2677,6 @@ const Style *stored_style()
  * Only newly generated VOLUME base/depths change; saved notes stay intact. */
 bool sounds(const Patch &p, unsigned vol);
 
-#if !NP_SAMPLE_PACK
 float loudness(const Patch &p, unsigned what)
 {
     const auto &v = p.v;
@@ -2588,15 +2713,12 @@ float exp2_down(float x)
     b.u = uint32_t(i + 127) << 23;
     return b.f * (1.f + f * (0.6931472f + f * (0.2402265f + f * 0.0555041f)));
 }
-#endif
 
-void leveled(Patch &p, unsigned what)
-{
 #if NP_SAMPLE_PACK
-    (void)what;
-    /* p76: no loudness matching. Keep the recipe's Volume and its depth
-     * relationship; use the last generation step for a persistent pitch
-     * offset instead. All generator entry points, including kits, end here.
+void transpose_sample(Patch &p)
+{
+    /* Transpose before predicting loudness so pitch and cutoff match the
+     * final sound. Kits use the same shift as individual sounds.
      * Draw once per sound, not on every note-on. Chromatic, independently
      * of the selected scale. The bass C1 floor does not constrain this. */
     int st = p.g->irange(-24, 24);
@@ -2619,10 +2741,10 @@ void leveled(Patch &p, unsigned what)
     for (auto &v : p.v) {
         if (v[XMOD_TYPE] != T_RATIO || !st)
             continue;
-        unsigned best = v[XMOD_RATE] >> 9;
+        unsigned best = np_ratio_index(v[XMOD_RATE] * (1.f / 65536.f));
         const float target = np_ratio_offset[best] + float(st) * (1.f / 127);
         float error = 100.f;
-        for (unsigned i = 0; i < 128u; ++i) {
+        for (unsigned i = 0; i < NP_RATIO_COUNT; ++i) {
             float d = np_ratio_offset[i] - target;
             d = d < 0.f ? -d : d;
             if (d < error) {
@@ -2630,10 +2752,14 @@ void leveled(Patch &p, unsigned what)
                 best = i;
             }
         }
-        v[XMOD_RATE] = uint16_t(ratio_detent(best));
+        v[XMOD_RATE] = best == np_ratio::eighth ? 0u : uint16_t(ratio_detent(best));
     }
 #endif
-#else
+}
+#endif
+
+void leveled(Patch &p, unsigned what)
+{
     auto &v = p.v;
     float db = -16.f - loudness(p, what);
     /* Bound exp2's exponent and the smallest generated gain. */
@@ -2658,7 +2784,6 @@ void leveled(Patch &p, unsigned what)
     vv[BASE] = uint16_t(clamp16(int(vol * 65535.f + 0.5f)));
     for (unsigned l = XMOD_AMT; l <= XENV_AMT; l += XENV_AMT - XMOD_AMT)
         vv[l] = uint16_t(clamp16(0x8000 + int(float(int(vv[l]) - 0x8000) * c)));
-#endif
 }
 
 /* by weight among the instruments in `groups` (0: all of them); p55: the
@@ -2994,6 +3119,16 @@ bool mute(const Patch &p)
 
 void season(Patch &p, const Kit &k);
 
+inline __attribute__((always_inline)) void finish_sound(Patch &p, unsigned what)
+{
+    tempo_fit(p);
+    audible_filter(p, what);
+#if NP_SAMPLE_PACK
+    transpose_sample(p);
+#endif
+    leveled(p, what);
+}
+
 /* p70 DB: deeper basses (the user: they are all not deep enough).  After a
  * bass's recipe a draw takes some lower: 20 % a whole octave down; 15 %
  * keep their note and get a sine an octave under VCO1 on VCO2, when VCO2 is
@@ -3049,9 +3184,7 @@ void instrument(Patch &p, Gen &g, Context &cx, unsigned what)
             break;
         diag(D_MNRAND_MUTED) += 1u;
     }
-    tempo_fit(p);
-    audible_filter(p, what);
-    leveled(p, what);
+    finish_sound(p, what);
 }
 
 /* by weight from `groups` (0: any); not the same instrument twice running
@@ -3148,9 +3281,7 @@ void generate_kit(void *mgr, unsigned tag, unsigned page)
         kCatalogue[what].make(p, g);
         season(p, kit);
         deeper_fm(p);
-        tempo_fit(p);
-        audible_filter(p, what);
-        leveled(p, what);
+        finish_sound(p, what);
         emit(mgr, tag, note, p, what, G_KICK);
     }
     diag(D_MNRAND_KITS) += 1u;

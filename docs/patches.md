@@ -13,6 +13,129 @@ make test-patch-static # inspect image, branch targets and SysEx without Unicorn
 make test-patch      # run every injected entry point under emulation (when Unicorn works)
 ```
 
+### Sample Pack loudness (p87)
+
+The Sample Pack uses the same generation-time loudness model, target and
+modulation headroom as Standard. The model sees the final oscillator and
+cutoff positions after the chromatic shift. It adjusts Volume and the
+two modulation depths on Volume. This also applies to kit members.
+Playing a saved sound uses its stored settings.
+
+To fit the model, this variant packs the constant filter, ADSR and X-Env
+recipe bounds. Each table carries one mask for its explicit low bytes.
+Decoding restores the original 16-bit bounds before drawing any parameters.
+The 151 tables occupy 1,733 bytes and retain all 1,098 bounds.
+The [p76 section](#sp-sampling-variant-p76--2026-12-02) describes the range
+expansion and pitch shift.
+
+`tests/test_sample_pack_levels.py` compares the original Sample Pack, the
+reference Standard and the leveled Sample Pack. On 5,184 paired generations
+across all 54 recipes, the patch before gain and the final RNG state matched
+p86 Sample Pack. Applying p86 Standard's gain routine to those patches
+reproduced all 171 output parameters exactly.
+
+On two seeded audio renders per recipe (108 pairs, 200 ms gate, 300 ms
+tail), median modeled loudness moved from -21.15 to -20.07 dB and the
+95th percentile from -13.48 to -14.40 dB. The metric averages peak
+K-weighted 100 ms and 400 ms windows on the modeled analogue output.
+
+### Unlinked X-Env triggers at minimum brightness (p86)
+
+In the TYPE+WAVE step editor, the p85 panel requested 2 for an ordinary
+note and 16 for a trigger of the selected X-Env. Preset 1 sent 1 to the LED
+driver for both. In p86, SEQ 1–16 show empty steps at 0, notes at 1 and
+triggers at 3, including triggers on notes. During playback the playhead
+pulse adds to a trigger's resting level as it crosses that step. The LED
+writer refreshes the steps on entry and exit because a note with a trigger
+requests 16 in both views. The regression in `tests/test_led_level.py` follows actual SPI
+writes across both transitions and after removing the triggers.
+
+### Wavetables in generated instruments (p85)
+
+Standard and Sample Pack draw from the same weighted wave lists. Each
+choice happens when a patch is generated. Replaying a Mod Note uses its
+stored WAVE ID.
+
+| Modulation route | Additional choices | Chance on each draw |
+|---|---|---|
+| Ratio FM pitch operator in Pluck, Stab and Metal Perc, among others | FM Metal, Fifth Harmonic | 2/8 |
+| Carrier pitch with an FM index envelope in FM E-Piano, FM Bass, Mallet and Bell | Organ, E-Piano | 2/8 |
+| Filter FM, including Growl | Voice, Oboe, Clarinet | 3/8 |
+| Wobble and the optional cutoff movement on tonal and bass patches | Cello, Pluck, Organ | 3/10 |
+| Glitch modulator | Chip Pulse, Bitcrush, Grain, Chip Lead | 4/14 |
+
+These probabilities apply when the recipe uses the listed route. Glitch
+keeps its 3/7 chance of sample & hold. Dedicated noise sources still use
+S&H, and the gate and vibrato recipes keep their own wave choices.
+
+### X-Mod wavetables (p84)
+
+WAVE cycles from 0 to 17 and wraps to sine. IDs 0–4 are sine, triangle,
+square, saw and sample & hold. Project and Mod Note records store the
+selection in local 6. The same shapes work at free, synced, audio and Ratio
+rates. A single cycle describes the modulation contour, so the instrument
+names below identify the source of the waveform.
+
+| ID | Shape | AKWF source |
+|---|---|---|
+| 5 | Voice | `AKWF_hvoice_0002` |
+| 6 | FM Metal | `AKWF_fmsynth_0006` |
+| 7 | Chip Pulse | `AKWF_vgame_0001` |
+| 8 | Organ | `AKWF_eorgan_0003` |
+| 9 | Clarinet | `AKWF_clarinett_0002` |
+| 10 | Cello | `AKWF_cello_0002` |
+| 11 | Pluck | `AKWF_pluckalgo_0007` |
+| 12 | Oboe | `AKWF_oboe_0002` |
+| 13 | E-Piano | `AKWF_epiano_0005` |
+| 14 | Grain | `AKWF_granular_0004` |
+| 15 | Bitcrush | `AKWF_bitreduced_0006` |
+| 16 | Chip Lead | `AKWF_oscchip_0003` |
+| 17 | Fifth Harmonic | `AKWF_sinharm_0003` |
+
+The cycles come from Kristoffer Ekstrand's
+[CC0 AKWF collection](https://github.com/KristofferKarlAxelEkstrand/AKWF-FREE/tree/8de90bf94376670947369e69de0af6b9fbd19286/AKWF).
+The three p83 waves retain all 288 signed samples. Each new wave occupies
+14 bytes in flash, one cosine/sine coefficient pair for each of the first
+seven harmonics. At boot the firmware expands the bank into 1,248 bytes
+of DTCM immediately past the project map. The audio IRQ only interpolates.
+At 32 kHz the renderer blends from seven harmonics to three at 1–2 kHz
+and from three to the fundamental at 4–5 kHz. Above 5 kHz the upper
+partials have faded out. The tables share the existing saw phase and
+retrigger paths. Integer error carry makes every 32-point row sum to zero.
+
+To add a shape, take bins 1–7 of the source DFT, with cosine coefficients
+`2 Re(X[k])/N` and sine coefficients `-2 Im(X[k])/N`. Reconstruct cycles
+of 7, 3 and 1 harmonic at 32 phase points. Scale all coefficients by
+125 divided by the largest absolute sample across those cycles and round
+to signed bytes. Append the row to `patch/np_waves.h` and increase
+`NP_WAVE_COUNT`. The build reads the count from the linked image for all
+three panel actions, the setter and the project parameter. Both panel views
+map IDs 0–7 to four brightness units per step, then add one unit per shape
+so the display stays within the driver's 63-unit range.
+
+The 61 constant base-range tables used by the instrument generator now
+occupy 578 bytes, down from 1,020. The slot and flags fit in one byte.
+Each bound omits a zero low byte, and a range with equal ends stores its
+value once. Decoding happens when generating an instrument in the main loop.
+
+The standalone slot evaluators and the ten default arms **inside**
+`0x08112488` both need the new renderer. The latter implement pitch 1/2,
+cutoff and the four main ADSR parameters in the real audio IRQ. In p82,
+an out-of-range shape in these arms yielded zero. The p83 audio splice
+replaces that zero only for the added IDs and resumes at the original mix
+instruction. `tests/test_wave_panel.py` presses WAVE, reads the output of
+the inlined pitch evaluator and switches between two stored Mod Notes.
+`tests/test_wave_holes.py` follows both sides of branches and stock switch
+tables to verify the additional flash spans freed by the H4 dispatches.
+
+### Ratio FM down to 1/8 (p82)
+
+The left stop of RATE selects one eighth of the played note. At A4 the
+modulator runs at 55 Hz and at C1 it runs at about 4.09 Hz. The knob
+handler and block renderer both scale the unison frequency after lookup.
+Sample-pack pitch shifts can select the new ratio. See the [knob mapping
+and compatibility with saved patches](ratio-table.md).
+
 ### Large project switching (p81)
 
 The expensive part of a live slot change was rebuilding the project after
@@ -496,37 +619,10 @@ error in the ratio beats against the carrier.
 
 ### The ratio set
 
-64 detents in **two banks of 48**, split at the middle of the knob.
-
-**Lower half, detents 0–31:** 0.25 to 8.00 in quarters, the Dirtywave M8
-grid. Every value is a rational `p/4`, so every one is harmonic — the
-sidebands land on multiples of carrier/4, /2 or the carrier, and the tone
-keeps a definite pitch. Unison is the fourth click, 2:1 the eighth, 3:1 the
-twelfth, 4:1 the sixteenth. This is the half that does basses, keys and
-plucks.
-
-**Upper half, detents 32–63:** the irrational columns of the Yamaha
-four-operator coarse set, `n * m` for `m` in {√2, π/2, √3}, sorted, 0.707 to
-15.59. These are exactly what a quarter grid cannot express: with no
-rational relation between carrier and modulator the reflected sidebands
-never coincide with the upright ones, so there is no common divisor and no
-fundamental. Bells, gongs, struck metal.
-
-The Yamaha set's own harmonic column is not repeated — the lower bank
-already covers it at four times the resolution — and everything above 15.59
-is dropped, because position is `note/127 + offset` clamped at 1.0, so a
-ratio of 16 already runs out of table at G5.
-
-**The table is deliberately not monotonic.** Detent 31 is 8.00 and detent 32
-is 0.707: turning past the middle drops the pitch and switches character.
-That is the seam, and `tests/test_patch.py` pins it so nobody later
-"fixes" it.
-
-The tables live in
-`patch/np_lfo.cpp` as the ratios themselves and as their table positions,
-`12 * log2(R) / 127`; `tests/test_patch.py` checks every entry against its
-ratio, that the set is exactly the 64 documented products, and that unison's
-offset is exactly zero.
+The two 64-entry banks span 0.25–16 in quarter steps and the 64 sorted
+Yamaha-style products (0.7071–16.9706). The midpoint goes from 16 to 0.7071.
+P82 adds 1/8 at the left stop. The [complete table](ratio-table.md)
+gives the raw ranges and the positions of unison and the higher ratios.
 
 One semitone is `1/127` of the table position — the frequency table at
 `0x0817379C` spans MIDI 0 to 127 over its 256 steps — so a position of
@@ -696,7 +792,7 @@ would shift where in the knob's travel the zone begins; it cannot change what
 the noise sounds like once inside. Ten of 127 positions leaves room for a
 modest shift.
 
-**This adds no waveform and widens nothing.** An earlier attempt did add a
+**H5 kept all five waveforms.** See the X-Mod wavetables section above for the inlined audio path. An earlier attempt did add a
 sixth waveform — `setWaveform`'s clamp, the wrap count and the waveform arm
 of all three UI cycle sites. Every stock reader of the waveform byte was
 checked first and all of them bail safely, but on hardware the sixth position
@@ -1320,9 +1416,9 @@ use the variant. Existing saved sounds are not modified on load or play.
   it does not promise identical FM timbre at every offset. With
   `--xmod-follow-osc1`, ratio rates stay unchanged because they already
   track the transposed oscillator. Free/synced LFO rates stay unchanged.
-- Skip the loudness predictor and its volume/depth rescaling. Keep the
-  recipe-drawn Volume and its modulation amounts. The unused predictor and
-  exponential approximation are excluded from this variant, freeing flash.
+- Through p86, Sample Pack kept the recipe-drawn Volume and modulation
+  amounts and omitted the predictor. [p87](#sample-pack-loudness-p87)
+  applies the Standard correction after transposition.
   All added work runs during generation in main, with bounded loops, no
   new heap allocation, saved format, or audio/IRQ work.
 
@@ -2246,7 +2342,7 @@ Every other screen is as before.
 **Redrawing.** The writer revisits only dirty LEDs. An LED whose request
 stays 16 across the switch would keep its old level: PAGE A on entering
 the length screen of a one-page pattern, for one. So when the mode-3 state
-differs from the one last seen (`D_LED_SETTINGS`, `0x13F8`), those twenty
+differs from the one last seen (now `D_LED_VIEW`, `0x13F8`), those twenty
 LEDs are marked dirty.
 
 **Tests.** `tests/test_led_level.py` section 5 (4 new checks, 16 in all),

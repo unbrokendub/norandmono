@@ -81,7 +81,10 @@ class Panel:
                 self.uc.mem_write(DRV + 0x94 + 20 * i + 3, b'\x01')
         m.led_bytes = []
         m.settle(ms)
-        b, out = m.led_bytes, {}
+        return self.captured()
+
+    def captured(self):
+        b, out = self.m.led_bytes, {}
         index = {a: i for i, a in enumerate(self.addr)}
         for k in range(len(b) - 2):
             if b[k] == 0x80 and b[k + 1] in index:
@@ -125,10 +128,11 @@ def preset1():
     types, waves = [], []
     for _ in range(3):
         m.tap(2); types.append((p.want(TYPE), p.sent(200)[TYPE]))
-    for _ in range(4):
+    for _ in range(17):
         m.tap(3); waves.append((p.want(WAVE), p.sent(200)[WAVE]))
     check('TYPE (asked, sent): %s' % types, [t for t in types if t[0]], [(32, 2), (48, 3)])
-    check('WAVE (asked, sent): %s' % waves, waves, [(4, 1), (8, 2), (12, 3), (16, 4)])
+    check('WAVE (asked, sent): %s' % waves, waves,
+          [(4 * i if i <= 7 else 21 + i, i) for i in range(1, 18)])
 
 
 def playing():
@@ -208,6 +212,55 @@ def settings():
     check('preset 2, length screen: PAGE %s' % pages(s), pages(s)[:2], [6, 1])
 
 
+def unlink():
+    print('6. minimum brightness, TYPE+WAVE: notes, independent trigs and empty steps')
+    p = Panel(IMAGE)
+    m = p.m
+    m.tap(4); m.tap(5)                         # notes on steps 1 and 2
+    m.pot_values[9] = 0x6000; m.settle(120)     # cutoff
+    m.pot_values[21] = 0x1000; m.settle(100)    # X-Env amount
+    sent = p.sent(200)
+    m.led_bytes = []
+
+    def verify(label, expected):
+        # Latch only real driver writes after each gesture. Forcing a dirty
+        # frame here would hide a stale LED when the base stays at 16.
+        m.settle(160)
+        for i, writes in p.captured().items():
+            sent[i] = writes[-1]
+        m.led_bytes = []
+        check(label, [sent[i] for i in (SEQ1, SEQ1 + 1, SEQ1 + 4, SEQ1 + 2, PAGE_A)],
+              [*expected, 1])
+
+    def enter():
+        m.press(2); m.settle(30); m.press(3); m.settle(60)
+
+    def leave():
+        m.release(3); m.settle(30); m.release(2); m.settle(60)
+
+    enter()
+    m.tap(8); m.tap(5)                         # trig on empty step 5 and on note 2
+    verify('unlink: note, note+trig, trig, empty, page', (1, 3, 3, 0))
+    leave()
+    verify('ordinary steps after exit', (1, 1, 0, 0))
+    enter()
+    verify('saved trigs on re-entry', (1, 3, 3, 0))
+    leave()
+    m.tap(27)                                  # play, then view the running pattern
+    enter()
+    frames = p.frames(2400, mark=False)
+    for step in (2, 5):
+        levels = frames.get(SEQ1 + step - 1, [])
+        check(f'playhead rises above trigger {step} and returns to 3: {sorted(set(levels))}',
+              3 in levels and max(levels) > 3, True)
+    leave()
+    m.tap(27)                                  # stop before removing the trigs
+    enter()
+    m.tap(5); m.tap(8)
+    verify('removed both trigs', (1, 1, 0, 0))
+    leave()
+
+
 def main():
     stock()
     preset1()
@@ -215,6 +268,7 @@ def main():
     gesture()
     randomizer()
     settings()
+    unlink()
     print('%s -- the LEDs levelled (%d checks)' % ('PASS' if fail == 0 else 'FAIL', ok + fail))
     return 1 if fail else 0
 

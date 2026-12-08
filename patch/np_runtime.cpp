@@ -4,7 +4,8 @@
  * There is no source tree or linker script for the original application, so
  * writable state is deliberately kept in two ranges that the patcher owns:
  *
- *   0x2000E400..0x2001495F  diagnostics, clock timestamps and project map metadata in DTCM
+ *   0x2000E400..0x20014F67  diagnostics, clock timestamps and project map metadata in DTCM
+ *   0x20014F68..0x20015447  X-Mod wave bank, rebuilt before main
  *   0x3003C000..0x3003FFFF  fixed pools carved from the top of the D2 heap
  *
  * tools/patch.py reduces the stock heap limit by exactly 16 KiB.  This is

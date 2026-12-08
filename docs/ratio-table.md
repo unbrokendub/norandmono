@@ -1,8 +1,23 @@
 # X-Mod type 4 — the ratio table
 
-Read out of the shipped image: **128 detents, two banks of 64**. The rate knob
-picks one as `floor(value x 128)`, so each owns 0.78 % of the travel.
+In p82 RATE selects **129 ratios**. The centre of every p81 detent keeps
+its ratio. Near the left stop the panel scanner rounds ADC values of 512
+or less to zero, so 1/4 also needs a range above that point.
 
+| Saved RATE (out of 65,536) | Ratio |
+|---|---|
+| 0–255 | 1/8 |
+| 256–767 | 1/4 |
+| 768–1,151 | 1/2 |
+| 1,152–1,535 | 3/4 |
+| 1,536–2,047 | 1 (unison) |
+
+From unison onward the p81 mapping applies: `floor(value × 128)`,
+capped at 127. Older patches and automation in three ranges play lower:
+0–255 (1/4 → 1/8), 512–767 (1/2 → 1/4) and 1,024–1,151 (3/4 → 1/2).
+
+For 1/8 the firmware reads the unison frequency and divides it by eight,
+so even C1 gives about 4.09 Hz. For the two original banks,
 `position = ratioOffset[detent] + (note + transpose) / 127`, and the offset
 column is `12 * log2(ratio) / 127` — the ratio as a table position, so
 detent 3 (ratio 1.00) is exact unison with the played note.

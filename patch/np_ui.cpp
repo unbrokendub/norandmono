@@ -9,6 +9,7 @@
  */
 #include <stdint.h>
 #include "np_diag.h"
+#include "np_waves.h"
 
 extern "C" void np_ui_stock_switch(void *ui, void **event);
 extern "C" void np_diag_dispatch(void *ui, void *event);
@@ -193,22 +194,31 @@ extern "C" float np_led_target(const uint8_t *entry, unsigned index, float t)
     if (level < 1u || level > 4u)
         return t;
     const LedPreset &p = kLedPresets[level - 1u];
-    const uint32_t settings = reinterpret_cast<const volatile uint8_t *>(kPanel)[0x84] == 3u;
-    if (diag(D_LED_SETTINGS) != settings) {
-        diag(D_LED_SETTINGS) = settings;
+    const auto *panel = reinterpret_cast<const volatile uint8_t *>(kPanel);
+    enum { Ordinary, Settings, Unlink };
+    const uint32_t view = panel[0x84] == 3u ? Settings :
+                          level == 1u && panel[kMode] == 5u ? Unlink : Ordinary;
+    if (diag(D_LED_VIEW) != view) {
+        diag(D_LED_VIEW) = view;
         auto *drv = reinterpret_cast<volatile uint8_t *>(0x2000190Cu + 0x94u + 3u);
         for (unsigned i = 25; i < 45u; ++i)
             drv[20u * i] = 1u;
     }
     const auto *f = reinterpret_cast<const volatile int8_t *>(entry + 0x94);
-    const int s = f[0] + f[1] + f[2];        /* base + pulse + overlay  */
+    const int base = f[0];
+    const int s = base + f[1] + f[2];        /* base + pulse + overlay  */
     const float a = t - static_cast<float>(s); /* the writer's animation */
     float l;
     if (s <= 0) {
         l = 0.0f;
-    } else if (index == 46u) {                /* WAVE: 4/8/12/16 -> 1..4 */
+    } else if (index == 46u) {                /* Inverse of np_wave_led. */
+#if NP_XMOD_WAVES
+        int step = s <= 28 ? s / 4 : s - 21;
+        step = step < 1 ? 1 : step >= NP_WAVE_COUNT ? NP_WAVE_COUNT - 1 : step;
+#else
         int step = s / 4;
-        step = step < 1 ? 1 : step > 4 ? 4 : step;
+        step = step < 1 ? 1 : step > 7 ? 7 : step;
+#endif
         l = static_cast<float>(step) * (p.normal > 4.0f ? p.normal * 0.25f : 1.0f);
     } else if (index == 45u) {                /* TYPE: 16/32/48 -> 1/2/3 */
         const float n = p.normal > 3.0f ? p.normal : 3.0f;
@@ -217,10 +227,17 @@ extern "C" float np_led_target(const uint8_t *entry, unsigned index, float t)
             l = 1.0f;
     } else if (s < 8) {
         l = p.dim;
+    } else if (view == Settings && index - 25u < 20u) {   /* SEQ 1-16, PAGE A-D */
+        l = 6.0f * p.dim;
+    } else if (view == Unlink && index - 25u < 16u && base == 16) {
+        // The unlink renderer puts 16 in the base both for a trig alone
+        // and for a trig on a note. Add the preset-1 playhead pulse on
+        // top: its usual maximum with the resting level hides the cursor.
+        l = 3.0f;
+        if (a > 0.0f)
+            return l + a * 0.25f;
     } else {
         l = s < 24 ? p.normal : p.bright;
-        if (settings && index - 25u < 20u && l < 6.0f * p.dim)   /* SEQ 1-16, PAGE A-D */
-            l = 6.0f * p.dim;
     }
     if (a > 0.0f) {
         const float h = a * (1.0f / 16.0f) * p.high;

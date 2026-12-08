@@ -114,16 +114,11 @@ def main(image_path=None, syx_path=None):
     expect_bytes(image, xenv_master + 28, struct.pack('<2f', 3.6, 4.32), 'decay constants')
     expect_bytes(image, BLOB + 0xEC, struct.pack('<I', 0x3003C040), 'UI shadow address')
 
-    # H5 takes the noise route inside sample & hold instead of adding a
-    # sixth waveform, so the waveform list stays exactly as shipped.
-    for a, n, what in ((0x08156904, 2, "setWaveform clamp"),
-                       (0x0815E8D4, 2, "waveform wrap count"),
-                       (0x08150100, 2, "WAVE UI cycle, direct"),
-                       (0x08150552, 4, "WAVE UI cycle, alternate"),
-                       (0x081506EE, 2, "WAVE UI cycle, batch")):
-        if image[a - BASE:a - BASE + n] != stock[a - BASE:a - BASE + n]:
-            fail("%s at 0x%08X was modified; the waveform list must stay "
-                 "at five" % (what, a))
+    expect_bytes(image, 0x08156904, bytes.fromhex("1129"), "eighteen waveforms accepted")
+    extra = struct.unpack_from('<4I', image, blob_off + 0x238)
+    wave_defaults = (0x0811C456, 0x0811C1EC, 0x081563B2, 0x081567AE)
+    for address, target in zip(wave_defaults, extra):
+        expect_branch(image, md, address, 'b', target & ~1)
 
     if note_addr != 0x2000E4B4:
         fail("np_note is at 0x%08X, want the diagnostic block at 0x2000E4B4"
@@ -364,19 +359,19 @@ def main(image_path=None, syx_path=None):
                      "UI fix preserves release call site, project budget and exit callback")
 
     # Exact UI arms.  Each site is one `itete` carrying both counts: the
-    # waveform arm (local 6, five as shipped) and the X-Mod type arm
+    # waveform arm (local 6, eighteen) and the X-Mod type arm
     # (local 7, four).  Checking the whole pair catches a poke that landed on
     # the wrong arm and quietly shortened the other list.  Three
     # independently compiled UI implementations, all of which need both.
     for address, want, label in (
-            (0x081500FE, bytes.fromhex("15bf0527042706260726"),
+            (0x081500FE, bytes.fromhex("15bf1227042706260726"),
              "direct TYPE/WAVE cycle"),
-            (0x08150550, bytes.fromhex("15bf4ff005084ff0040806270727"),
+            (0x08150550, bytes.fromhex("15bf4ff012084ff0040806270727"),
              "alternate TYPE/WAVE cycle"),
-            (0x081506EA, bytes.fromhex("15bf042305234ff007094ff00609"),
+            (0x081506EA, bytes.fromhex("15bf042312234ff007094ff00609"),
              "batch TYPE/WAVE cycle"),
             (0x0815E8D6, bytes.fromhex("0400"), "generic type count"),
-            (0x0815E8D4, bytes.fromhex("0500"), "waveform count, stock"),
+            (0x0815E8D4, bytes.fromhex("1200"), "waveform count"),
             (0x08112C8C, bytes.fromhex("00bf"), "DSP splice tail")):
         expect_bytes(image, address, want, label)
 
@@ -473,6 +468,20 @@ def main(image_path=None, syx_path=None):
              (0x081591D4, 4), (0x0815E8D6, 2), (0x0815EA38, 4))
     if ev_log:                                    # EV: the X-Env trigger, logged
         spans = spans + ((0x08156074, 6),)
+    spans += ((0x08156904, 2), (0x0815E8D4, 2), (0x08150100, 2),
+              (0x08150552, 4), (0x081506EE, 2))
+    wave_led, = struct.unpack_from('<I', image, blob_off + 0x250)
+    for site in (0x0814F7D8, 0x0814F8D2):
+        expect_branch(image, md, site, 'bl', wave_led & ~1)
+        expect_bytes(image, site + 4, bytes.fromhex('00bf'), 'WAVE level splice tail')
+        spans += ((site, 6),)
+    spans += tuple((addr, 4) for addr in wave_defaults)
+    inline_wave_sites = (0x08114FB4, 0x08114FC0, 0x08114FD4, 0x08114FDC,
+                         0x08114FE4, 0x08114FEC, 0x08114FFC, 0x08115008, 0x08115010, 0x08115018)
+    wave_audio, = struct.unpack_from('<I', image, blob_off + 0x248)
+    for site in inline_wave_sites:
+        expect_branch(image, md, site, 'bl', wave_audio & ~1)
+    spans += tuple((site, 4) for site in inline_wave_sites)
     # HL/HM: code of ours in stock code the patches leave unreachable.  The
     # build's manifest names each hole it filled; each holds its linker
     # section, then udf.  The stock randomizer's body has its own checks:
@@ -537,7 +546,9 @@ def main(image_path=None, syx_path=None):
         for tbh in tables:
             offsets = struct.unpack('<5H', at(image, tbh+4, 10))
             assert all(not base <= tbh+4+2*x < end for x in offsets)
-    for base in filled:
+    from test_wave_holes import check_wave_holes
+    expanded_waves = check_wave_holes(stock, holes)
+    for base in filled - expanded_waves:
         if base in pool_exit:
             site, target = pool_exit[base]
             expect_branch(image, md, site, 'b', target)

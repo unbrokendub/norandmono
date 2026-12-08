@@ -59,12 +59,14 @@ patch: build/mono_V2.2.0r-patched.syx
 patch-dsp-ab: patch
 	python3 tools/patch.py build --dsp-opt Os
 
-build/mono_V2.2.0r-patched.syx: build/firmware.bin patch/np_patch.S patch/np_xenv.S patch/np_lfo.cpp patch/np_midi.cpp patch/np_runtime.cpp patch/np_diag.h patch/np_sync.h patch/np_ui.cpp patch/np_random.cpp patch/np_mnrand.cpp patch/np.ld tools/patch.py
+build/mono_V2.2.0r-patched.syx: build/firmware.bin patch/np_patch.S patch/np_xenv.S patch/np_lfo.cpp patch/np_midi.cpp patch/np_runtime.cpp patch/np_diag.h patch/np_sync.h patch/np_ratio.h patch/np_waves.h patch/np_ui.cpp patch/np_random.cpp patch/np_mnrand.cpp patch/np.ld tools/patch.py
 	python3 tools/patch.py build
 
 ## run the injected code under emulation (needs unicorn in build/venv)
 test-patch: build/venv/bin/python build/mono_V2.2.0r-patched.syx
 	build/venv/bin/python tests/test_patch.py
+	build/venv/bin/python tests/test_ratio_pot.py
+	build/venv/bin/python tests/test_wave_panel.py
 	$(MAKE) test-ui
 	build/venv/bin/python tests/test_scale_random.py
 	build/venv/bin/python tests/test_xenv.py
