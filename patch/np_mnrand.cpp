@@ -469,26 +469,32 @@ struct Patch {
             set(slot, BASE, value);
         }
     }
-    __attribute__((noinline)) void filter(const uint16_t *t) { filter(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]); }
-    __attribute__((noinline)) void adsr(const uint16_t *t) { adsr(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]); }
-    __attribute__((noinline)) void xenv(unsigned slot, const uint16_t *t) { xenv(slot, t[0], t[1], t[2], t[3], t[4], t[5]); }
 #if NP_SAMPLE_PACK
-    void filter(const uint8_t *packed) {
+    /* Apply the four range pairs directly in recipe order, including
+     * sustain before release. Avoid passing eight unpacked arguments. */
+    void controls(const uint8_t *packed, const uint8_t (&slots)[4]) {
         uint16_t t[8];
         unpack_bounds(packed, t, 8);
-        filter(t);
+        for (unsigned i = 0; i < 4; ++i)
+            base(slots[i], t[2 * i], t[2 * i + 1]);
+    }
+    void filter(const uint8_t *packed) {
+        static constexpr uint8_t slots[] = {CUTOFF, RESO, COLOR, FENV};
+        controls(packed, slots);
     }
     void adsr(const uint8_t *packed) {
-        uint16_t t[8];
-        unpack_bounds(packed, t, 8);
-        adsr(t);
+        static constexpr uint8_t slots[] = {ATTACK, DECAY, SUSTAIN, RELEASE};
+        controls(packed, slots);
     }
     void xenv(unsigned slot, const uint8_t *packed) {
         uint16_t t[6];
         unpack_bounds(packed, t, 6);
-        xenv(slot, t);
+        xenv(slot, t[0], t[1], t[2], t[3], t[4], t[5]);
     }
-#endif
+#else
+    __attribute__((noinline)) void filter(const uint16_t *t) { filter(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]); }
+    __attribute__((noinline)) void adsr(const uint16_t *t) { adsr(t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]); }
+    __attribute__((noinline)) void xenv(unsigned slot, const uint16_t *t) { xenv(slot, t[0], t[1], t[2], t[3], t[4], t[5]); }
     /* the shared main envelope (amp and filter) */
     void adsr(unsigned a_lo, unsigned a_hi, unsigned d_lo, unsigned d_hi,
               unsigned s_lo, unsigned s_hi, unsigned r_lo, unsigned r_hi)
@@ -498,6 +504,7 @@ struct Patch {
         base(SUSTAIN, s_lo, s_hi);
         base(RELEASE, r_lo, r_hi);
     }
+#endif
     /* a percussive shape: no sustain, and a release that matches the
      * decay so a short gate ends the sound the way a long one would */
     void hit(unsigned d_lo, unsigned d_hi)
@@ -2715,6 +2722,35 @@ float exp2_down(float x)
 }
 
 #if NP_SAMPLE_PACK
+#if NP_XMOD_WAVES
+/* p88: about 30% of complete Sample Pack sounds should use a new wave.
+ * Preserve existing wavetable patches. Change at most one active sine or
+ * triangle, favouring FM over slow movement. Leave vibrato and gates alone.
+ * The pitch draw uses the high part of the RNG word. Taking its residue
+ * here keeps the next kit member's random sequence intact. */
+void sample_wave(Patch &p)
+{
+    uint16_t *candidate = nullptr;
+    for (unsigned slot = 0; slot < kSlots; ++slot) {
+        auto &v = p.v[slot];
+        if (v[XMOD_WAVE] >= np_waves::first)
+            return;
+        if (v[XMOD_WAVE] > W_TRI || slot == VOLUME)
+            continue;
+        if (v[XMOD_TYPE] < T_AUDIO && (slot & ~4u) <= 1u)
+            continue;
+        if (v[XMOD_AMT] != 0x8000 || (v[XENV_DEST] == 1 && v[XENV_AMT] != 0x8000))
+            candidate = v;
+    }
+    if (!candidate)
+        return;
+    const unsigned chance = candidate[XMOD_TYPE] >= T_AUDIO ? 80u : 22u;
+    const unsigned draw = p.g->s % (100u * np_waves::count);
+    if (draw < chance * np_waves::count)
+        candidate[XMOD_WAVE] = np_waves::first + draw % np_waves::count;
+}
+#endif
+
 void transpose_sample(Patch &p)
 {
     /* Transpose before predicting loudness so pitch and cutoff match the
@@ -3125,6 +3161,9 @@ inline __attribute__((always_inline)) void finish_sound(Patch &p, unsigned what)
     audible_filter(p, what);
 #if NP_SAMPLE_PACK
     transpose_sample(p);
+#if NP_XMOD_WAVES
+    sample_wave(p);
+#endif
 #endif
     leveled(p, what);
 }

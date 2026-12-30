@@ -13,6 +13,23 @@ make test-patch-static # inspect image, branch targets and SysEx without Unicorn
 make test-patch      # run every injected entry point under emulation (when Unicorn works)
 ```
 
+### Sample Pack waves (p88)
+
+About 30% of unrestricted Sample Pack draws have at least one active
+X-Mod using an added wave. In the ARM emulator, 14,884 of 50,000 draws
+with the default weighted picker and its repeat check met this criterion
+(29.77%). Equal sampling of all 54 recipes gave 16,404 of 54,000 (30.38%).
+The rate varies with the selected group, style and recipe.
+
+The generator keeps the p85 choices. If a patch has only stock waves,
+it considers the last active sine or triangle in slot order, excluding
+master Volume and slow pitch or fine-tuning modulation. It can replace
+that one shape with any of the 13 new waves. The chance on this eligible
+slot is 80% for audio or Ratio and 22% for free or synced LFOs. The
+decision reuses the pitch draw's RNG word so later kit members keep the
+same sequence. S&H noise, gates and vibrato retain their original shapes.
+The adjustment runs once during generation, before the p87 gain correction.
+
 ### Sample Pack loudness (p87)
 
 The Sample Pack uses the same generation-time loudness model, target and

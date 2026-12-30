@@ -7,13 +7,18 @@ X-Mod type for FM, and a 64-scale library.
 
 This is an independent project, not affiliated with or endorsed by Norand.
 
-**This repository does not contain Norand's firmware.** You build the patched
-image yourself from the official V2.2.0r update file. The build applies byte
-patches to that file and appends a blob of new code (C++ and ARM assembly).
-The result is a normal SysEx update for the stock bootloader.
+**[Download the latest SysEx files](https://github.com/unbrokendub/norandmono/releases/latest).**
+Choose **Standard** for the usual generator or **Sample Pack** for wider
+variations, random transposition and more frequent wavetable modulation.
+Each file is a complete firmware update. Install one using **TEMPO + FUNC**
+at power-on and follow the [flashing instructions](#flashing).
 
-The unit's bootloader is never modified. A bad or unwanted image is undone by
-flashing the official update the same way.
+The original `mono_secondary_bootloader.syx` is a separate download for
+units that lack the secondary bootloader. If **TEMPO + FUNC** already
+starts the updater, skip that file.
+
+To [build from source](#building), supply the original V2.2.0r update.
+The build applies byte patches and appends new C++ and ARM assembly code.
 
 ---
 
@@ -117,15 +122,17 @@ rumble, FX and more.
 
 The instrument list is in [docs/instruments.md](docs/instruments.md).
 
-**Optional Sample Pack build (p87).** For recording a personal sample
+**Optional Sample Pack build (p88).** For recording a personal sample
 library, `build/venv/bin/python tools/patch.py build --sample-pack` expands
 continuous recipe ranges by half their original width at each end and
 gives each new sound a chromatic -24..+24-semitone shift, within parameter
 limits. After that shift, it applies Standard's loudness correction to
 all 54 recipes. Predicted loud sounds get less output gain. Quieter
 sounds can use up to 95% Volume, subject to modulation headroom.
+About 30% of unrestricted draws use at least one of the 13 added X-Mod
+waves. The rate varies by recipe and selected instrument group.
 It writes `build/mono_V2.2.0r-patched-sample-pack.syx`. The correction
-applies when generating a sound. See the [sampling variant notes](docs/patches.md#sample-pack-loudness-p87).
+applies when generating a sound. See the [sampling variant notes](docs/patches.md#sample-pack-waves-p88).
 
 ### Scales
 
@@ -341,10 +348,10 @@ shapes. [Wave IDs and sources](docs/patches.md#x-mod-wavetables-p84)
 
 ### Steps
 
-1. Download the official **Mono firmware V2.2.0r** update from Norand and put
-   it in the repository root as `mono_V2.2.0r.syx`.
-2. For the bootloader checks, also add the official secondary bootloader as
-   `mono_secondary_bootloader.syx`.
+1. Put the original **Mono firmware V2.2.0r** update in the repository
+   root as `mono_V2.2.0r.syx`.
+2. For the bootloader checks, also add `mono_secondary_bootloader.syx`
+   from the [release assets](https://github.com/unbrokendub/norandmono/releases/latest).
 3. Build:
 
    ```bash
@@ -551,7 +558,7 @@ docs/
   write outside its object. On the unit that is a fault, which the fault
   handler turns into a reset. An unknown event id in that SysEx aborts,
   and the watchdog resets the unit.
-- The image is close to the bootloader's 512 KiB limit. About 1.2 KiB is
-  left.
+- The p88 Standard image fills the bootloader's 512 KiB limit. The p88
+  Sample Pack image has 32 bytes to spare.
 - Analog behaviour (filter, drive, levels) differs from the bench's digital
   model. Instrument levels were set from the model.
